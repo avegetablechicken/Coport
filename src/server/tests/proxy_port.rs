@@ -334,7 +334,7 @@ async fn decrypted_tunnels_only_serve_their_destination() {
     }
 }
 
-// Proxy clients (Copool with chatgpt_base_url on this listener) send loopback
+// Proxy clients with chatgpt_base_url on this listener send loopback
 // base URLs through the proxy as absolute-form requests naming the listener.
 // They are served only while the listener is used as a proxy port.
 #[tokio::test]
@@ -381,7 +381,7 @@ async fn absolute_form_requests_are_served_only_for_this_proxy_port() {
     }
 }
 
-// Copool's usage refresh: a reqwest client using this listener as its proxy
+// Usage refresh: a reqwest client using this listener as its proxy
 // (without a loopback exemption) and a loopback chatgpt_base_url sends an
 // absolute-form request naming the listener; it reaches the account's exit.
 #[tokio::test]
@@ -454,7 +454,7 @@ async fn proxy_clients_reach_the_account_exit_with_a_loopback_base_url() {
     assert_eq!(finished["status"], "200");
     assert_eq!(finished["account_id"], "acct-1");
     assert_eq!(finished["proxy"], "selected");
-    // Copool tries these paths when the primary account usage request fails.
+    // Clients may try these paths when the primary account usage request fails.
     for fallback in ["/api/codex/usage", "/wham/usage"] {
         let url = format!("http://{local}{fallback}?x=a%2Fb");
         let response = client
@@ -486,7 +486,7 @@ async fn proxy_clients_reach_the_account_exit_with_a_loopback_base_url() {
     }
 }
 
-// Copool's Claude usage through the proxy port before the proxy CA is
+// Claude usage through the proxy port before the proxy CA is
 // trusted, or while it still trusts a replaced proxy CA of the same name: the
 // client refuses the certificate and nothing is forwarded. Clients trust only
 // the given root, never this machine's trust store.

@@ -26,7 +26,7 @@
   --teal: #30b0c7;
   --indigo: #5856d6;
   --brown: #a2845e;
-  /* Traffic share hues: Codex teal after OpenQuota, Claude orange, Antigravity blue, Grok violet; fainter shades rank lower. */
+  /* Traffic share hues: Codex teal, Claude orange, Antigravity blue, Grok violet; fainter shades rank lower. */
   --codex-1: #10a37f;
   --codex-2: #74cda8;
   --codex-3: #9fdacc;
@@ -35,7 +35,7 @@
   --claude-2: #f28a5c;
   --claude-3: #f7b292;
   --claude-4: #fbd2c0;
-  /* Antigravity blue, after Copool's mark. */
+  /* Antigravity blue. */
   --antigravity-1: #1c7df1;
   --antigravity-2: #6aa8f5;
   --antigravity-3: #9fc6f8;
@@ -1237,7 +1237,7 @@ details.disclosure summary .disclosure-value {
 .traffic-review-all { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; color: var(--orange); }
 .traffic-review-all svg { width: 12px; height: 12px; }
 .credential-traffic .chart { height: 48px; }
-/* Request share per credential: a ring after OpenQuota's spend ring, with a legend. */
+/* Request share per credential: a ring chart with a legend. */
 .traffic-share { display: flex; align-items: center; gap: 16px; padding: 6px 0 4px; }
 .share-ring { position: relative; display: grid; place-items: center; flex: none; width: 84px; height: 84px; }
 .share-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }

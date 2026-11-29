@@ -228,7 +228,7 @@ from `env` first, then from the JSON root. The selected file must contain both
 an API credential and `ANTHROPIC_BASE_URL`.
 
 Search is recursive across `claude.config_dirs`, without following child symlinks.
-As in OpenQuota, JSON filenames containing both `settings` and the selector take
+JSON filenames containing both `settings` and the selector take
 priority; otherwise the filename or its stem must equal the selector (`api` or
 `api.json`). Multiple matching files are an error; use a more specific filename.
 File credentials and upstreams are reloaded for requests; which file a selector
@@ -344,8 +344,8 @@ saved login. Antigravity renews the token itself and saves the new one there, as
 does Coport with `auto_refresh_access_token` (see
 [Automatic OAuth renewal](#automatic-oauth-renewal)).
 So is an access token issued by a refresh of the login's refresh token that
-Coport relayed: apps that renew the login themselves, such as Copool and
-OpenQuota, may keep the new token without saving it in the item. Such tokens
+Coport relayed: apps that renew the login themselves may keep the new token
+without saving it in the item. Such tokens
 are kept in memory as SHA-256 digests until their `expires_in` (at most 64),
 and stop counting as the saved login once the item holds another refresh token.
 On macOS Coport reads the item through `/usr/bin/security`, as go-keyring
@@ -358,8 +358,8 @@ prompt may appear.
 
 The saved login takes the route of its email, then `default`, then
 `account_fallback`, then `fallback`. Antigravity's own login records no email,
-so only `default` and the fallbacks apply to it unless the login was saved by
-Copool (which records `id_token_email`), its first token refresh through Coport
+so only `default` and the fallbacks apply to it unless the login includes
+`id_token_email`, its first token refresh through Coport
 names it (see [Connect Antigravity](clients.md#connect-antigravity)), or an
 explicit `account_probe` names it: with `account_probe`, a saved login without
 an email is looked up once, as below, before its first request or refresh is
@@ -439,7 +439,7 @@ grok:
 
 Grok Build keeps its logins in `auth.json` in its home, an object of sign-ins
 keyed by issuer and client, each holding the access token (`key`), the refresh
-token and the account's `user_id` and `email`. As Copool and OpenQuota read it,
+token and the account's `user_id` and `email`.
 Coport reads the file in each listed home for each request; `homes` follows
 Codex's `homes`. When omitted, Grok Build uses `$GROK_HOME` or `~/.grok`.
 An explicit `grok.auth_file` selects one file in place of `homes`. A saved access
@@ -468,11 +468,11 @@ as [Codex API URL routes](clients.md#codex-api-url-routes) are and forwards any
 key to that upstream; one naming `base_url.account`, `cli-chat-proxy.grok.com`,
 `api.x.ai` or `auth.x.ai` is rejected, so xAI's hosts stay routed by credential.
 
-Grok Build and Copool initiate token renewal themselves. With a Grok account
+Grok clients initiate token renewal themselves. With a Grok account
 route, the proxy port accepts `POST https://auth.x.ai/oauth2/token` and routes it
 by the refresh token, as does the listener at `/grok/https://auth.x.ai/oauth2/token`
 for a Grok Build whose issuer points there (see [Grok Build sign-in and
-renewal](clients.md#grok-build-sign-in-and-renewal)). See [Copool subscription usage](clients.md#copool-grok-subscription-usage)
+renewal](clients.md#grok-build-sign-in-and-renewal)). See [Grok subscription usage](clients.md#grok-subscription-usage)
 for first use and token rotation. `auto_refresh_access_token` does not apply to Grok. `account_probe`
 and `mcp_fallback` are not supported. As for Codex with `account_auth_file_only:
 true`, the desktop app's routing page marks the saved logins' routes active and
@@ -687,8 +687,8 @@ token to use the rotated login; aliases are bounded, disappear on proxy restart,
 are revoked when the saved login changes externally or is removed. Clients should still
 reload their saved login after rotation.
 
-Antigravity's saved login (with `saved_login`) is renewed as Antigravity and Copool
-renew it: at `oauth2.googleapis.com/token`, with Antigravity's OAuth client. Coport
+Antigravity's saved login (with `saved_login`) is renewed at
+`oauth2.googleapis.com/token`, with Antigravity's OAuth client. Coport
 names that client only by its SHA-256 digests: it takes the ID and secret from the last
 refresh Antigravity sent through the proxy, else from the `agy` executable on `PATH`
 (or in `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin`, following a launcher

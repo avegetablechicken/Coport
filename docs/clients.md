@@ -86,7 +86,7 @@ For matched ChatGPT credentials, `/responses`, `/v1/responses` and
 matched ChatGPT login. API Keys cannot read subscription limits or account
 profiles, or consume reset credits.
 
-For a matched ChatGPT login, Copool's fallback paths `/wham/usage` and
+For a matched ChatGPT login, the compatibility paths `/wham/usage` and
 `/api/codex/usage` also take the account's route to `GET /backend-api/wham/usage`.
 
 ChatGPT login refreshes can also use the saved account's proxy. Codex reads the
@@ -263,7 +263,7 @@ export CODEX_CA_CERTIFICATE="$HOME/.local/share/coport-rust/tls/proxy-ca.pem" # 
 ```
 
 Clients keep their original HTTPS API URLs. The GUI's setup snippets show the
-exact path while the setting is on. Apps started from Finder, such as Copool,
+exact path while the setting is on. Apps started from Finder
 see no shell variables; for those, add the proxy CA to the trust store as for the
 loopback CA above (its name constraints limit it to the decrypted hosts), then
 restart the app. A client that does not trust it, or still trusts a replaced
@@ -715,13 +715,13 @@ Neither the issuer path nor the device flow is documented as a proxy interface
 by xAI; check a renewal in Activity after upgrading Grok Build. Inside a
 decrypted CONNECT to `auth.x.ai`, the document is returned unchanged.
 
-## Copool Grok subscription usage
+## Grok subscription usage
 
 Set `connect_credential_routing: true` in Coport and add a Grok route to the
 same YAML file. This example sends subscription requests through an existing
 outbound proxy named `us`. Use `none` for a direct outbound connection.
-Copool's logins are not in Grok Build's `auth.json`, so turn off the saved-login
-policy, which is on by default for every Grok endpoint:
+For clients whose logins are not in Grok Build's `auth.json`, turn off the
+saved-login policy, which is on by default for every Grok endpoint:
 
 ```yaml
 grok:
@@ -732,13 +732,13 @@ grok:
 
 Apply the configuration and check the Proxy card. If the stored proxy CA
 does not cover `auth.x.ai` and `cli-chat-proxy.grok.com`, use **Replace &
-Trust**, then reopen Copool so it loads the updated trust. Set Copool's
-account proxy to Coport's HTTP listening address (e.g. `http://127.0.0.1:8787`).
+Trust**, then restart the client so it loads the updated trust. Configure the
+client to use Coport's HTTP listening address (e.g. `http://127.0.0.1:8787`) as its proxy.
 
-Copool sends Grok Build's form-encoded refresh grant to `POST /oauth2/token`
-on `auth.x.ai`. It reads `GET /v1/billing?format=credits` and
-`GET /v1/settings` on `cli-chat-proxy.grok.com`. Base URL clients may also
-reach these paths under `/grok`. Copool owns token renewal and saves the response.
+Clients can send Grok Build's form-encoded refresh grant to `POST /oauth2/token`
+on `auth.x.ai`, and query usage and plan details with `GET /v1/billing?format=credits`
+and `GET /v1/settings` on `cli-chat-proxy.grok.com`. Base URL clients may also
+reach these paths under `/grok`. The client owns token renewal and saves the response.
 
 A Grok Build login can take its own exit from the first request. For example,
 with `ny2` declared under `proxies`:
@@ -771,7 +771,7 @@ To select different exits per login, add `grok.routing.account` entries.
 Selectors match the exact `user_id/team_id`, then `user_id`, then email.
 Optionally set `grok.auth_file` to the Grok Build login file (usually
 `~/.grok/auth.json`) to identify its access or refresh token on first use.
-With `account_auth_file_only: false`, the first request of another Copool
+With `account_auth_file_only: false`, the first request of an unknown
 login uses `account_fallback` or `fallback`. With neither configured, or with
 the policy on, Coport rejects unknown accounts locally.
 A successful renewal associates the returned token digests with the account

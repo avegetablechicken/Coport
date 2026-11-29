@@ -525,7 +525,7 @@ async fn claude_auto_rotation_registers_the_new_token_for_manual_renewal() {
             .count(),
         1
     );
-    // A fresh daemon receiving Copool's profile request first identifies the
+    // A fresh daemon receiving a profile request first identifies the
     // bearer via the probe, then forwards the original GET via the account.
     let cold = running(&config).await;
     trust(&cold, &lookup, &lookup_url);

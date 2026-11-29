@@ -938,7 +938,7 @@ async fn antigravity_refresh(running: &Running, refresh: &str, client: &str) -> 
         .unwrap()
 }
 
-// Copool and OpenQuota renew Antigravity's saved login themselves and keep
+// Clients may renew Antigravity's saved login themselves and keep
 // the new access token without saving it where the login is read; their
 // next requests were refused as not the saved login's.
 #[tokio::test]

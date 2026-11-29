@@ -27,8 +27,8 @@ app.
 - Antigravity (Google AI Pro) Cloud Code requests routed by Google login, and Gemini API key
   requests by key or upstream URL, with Gemini token usage in Activity
 - Grok Build requests routed by xAI login or API key, read from Grok Build's `auth.json`
-- Grok Build subscription token renewal, usage and plan queries from Copool, with
-  account-specific exits. [Copool setup](docs/clients.md#copool-grok-subscription-usage)
+- Grok Build token refresh, usage and plan requests routed through each account's
+  outbound proxy. [Grok Build setup](docs/clients.md#connect-grok-build)
 - Logins read where the CLIs keep them (`auth.json`, `.credentials.json` or the OS credential
   store), refreshed per request
 - HTTP, HTTPS and SOCKS5 outbound proxies with authentication and ordered, health-checked
@@ -144,7 +144,7 @@ rebuilds. The first signed build may still require “Always Allow”; this does
 bypass authorization or provide notarization. This applies to the bundled app
 and daemon, not binaries launched directly from `target/release`.
 
-On Linux, the panel uses Copool's frosted backdrop: a blurred snapshot of the
+On Linux, the panel uses a frosted backdrop: a blurred snapshot of the
 screen taken before opening on X11, with the GNOME wallpaper as a fallback on
 Wayland. The backdrop stays fixed while the panel is open; if neither source is
 available, the panel keeps its opaque background.
@@ -152,7 +152,7 @@ While open, the Linux panel grows as needed but keeps its height when switching
 to shorter pages to avoid resize flicker; reopening fits it to the current page.
 In-panel menus blur the page behind them when WebKitGTK compositing is enabled,
 otherwise they reuse the frosted background. NVIDIA systems automatically use
-Copool's shared-memory rendering workaround unless renderer environment variables
+a shared-memory rendering workaround unless renderer environment variables
 were explicitly configured.
 
 ## Background service
@@ -173,10 +173,3 @@ target/release/coport service status
 | [Logs](docs/logs.md) | Log files, events, model-call accounting, WebSocket timeouts |
 | [mihomo and Clash](docs/mihomo.md) | One local listener per outbound node |
 | [Development](docs/development.md) | Checks, tests and source layout |
-
-## Acknowledgments
-
-Special thanks to **[Copool](https://github.com/AlickH/Copool)** and its contributors; its local
-proxy implementation informed this project's design. Coport's HTTP parsing and account routing are
-implemented separately and do not include Copool's account pool, rotation, quota management, model
-mapping or protocol conversion. Thanks also to [mihomo](https://github.com/MetaCubeX/mihomo).

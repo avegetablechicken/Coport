@@ -99,7 +99,7 @@ function tagColors(names) {
   }
   return colors;
 }
-// Original provider SVGs copied from OpenQuota; CSS masks apply the GUI theme color.
+// CSS masks apply the GUI theme color to provider SVGs.
 function serviceMark(service) {
   const name = { Claude: "claude", Codex: "codex", Antigravity: "antigravity", Grok: "grok" }[service];
   return name ? `<span class="service-mark ${name}-mark" aria-hidden="true"></span>` : "";

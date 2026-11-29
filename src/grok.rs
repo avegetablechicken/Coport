@@ -1,5 +1,5 @@
 //! Grok forwarding: the requests of Grok Build (`grok`) to xAI, routed by the
-//! login or API key they carry. As Copool and OpenQuota read it, Grok Build
+//! login or API key they carry. Grok Build
 //! keeps its sign-ins in `auth.json` in its home (`~/.grok`, or `GROK_HOME`):
 //! an object keyed `<issuer>::<client id>`, each holding the access token
 //! (`key`), `refresh_token`, `expires_at` and the account's `user_id` and
@@ -189,7 +189,7 @@ fn login(value: &Value) -> Option<Login> {
 }
 /// The logins an `auth.json` holds, xAI's first: the object of sign-ins
 /// Grok Build writes, or one sign-in by itself. A byte order mark is
-/// skipped, as Copool does. None when the text is not such JSON.
+/// skipped. None when the text is not such JSON.
 pub(crate) fn parse_logins(text: &str) -> Option<Vec<Login>> {
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim()).ok()?;
     if let Some(login) = login(&value) {
@@ -839,7 +839,7 @@ pub(crate) mod tests {
         assert_eq!(logins[0].identity.user_id.as_deref(), Some(USER_ID));
         assert_eq!(logins[0].identity.email.as_deref(), Some("A@Example.com"));
         assert_eq!(logins[1].access_token, "other-issuer-token");
-        // One sign-in by itself, as Copool imports it.
+        // One sign-in by itself.
         let single = parse_logins(r#"{"key":"one","email":"not-an-email"}"#).unwrap();
         assert_eq!(single[0].identity, GrokIdentity::default());
         assert_eq!(

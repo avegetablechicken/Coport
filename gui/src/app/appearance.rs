@@ -1,4 +1,4 @@
-//! Linux WebKit compositing, ported from Copool.
+//! Linux WebKit compositing.
 use tauri::{App, Manager};
 
 pub fn configure(app: &mut App) -> tauri::Result<()> {

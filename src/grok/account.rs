@@ -210,7 +210,7 @@ impl Grok {
         Ok((choice, identity, None))
     }
 
-    /// Copool always asks for the official subscription URLs. Translate those
+    /// Clients may request the official subscription URLs. Translate those
     /// and scoped base-URL requests to the configured base, preserving only
     /// the supported paths. OAuth requests always stay at the xAI issuer:
     /// renewal at its token endpoint, which also completes a device sign-in,

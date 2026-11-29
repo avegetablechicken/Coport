@@ -104,7 +104,7 @@ claude:
 #   routing:
 #     account:
 #       "you@example.com": us # A saved login's email or user ID; default: any other.
-#     # account_fallback: us # First renewal for a Copool login unknown to Coport.
+#     # account_fallback: us # First renewal for a login unknown to Coport.
 #     # api_key:
 #     #   MY_SUB2API_GROK_API_KEY: none # This environment variable holds the direct-route key.
 #     #   "gateway.example.com/v1": us # .../grok/https://gateway.example.com/v1

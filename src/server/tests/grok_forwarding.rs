@@ -296,7 +296,7 @@ async fn grok_issuer_scope_serves_discovery_device_sign_in_and_renewal() {
 }
 
 #[tokio::test]
-async fn copool_grok_refresh_and_usage_follow_the_account_across_rotation_and_restart() {
+async fn grok_refresh_and_usage_follow_the_account_across_rotation_and_restart() {
     let mut bootstrap = fixture("http", "grok").await;
     let mut mapped = fixture("http", "grok").await;
     let bootstrap_url = format!("http://{}", bootstrap.addr);

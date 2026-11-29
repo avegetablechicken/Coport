@@ -346,7 +346,7 @@ pub fn query_url(base: &str, target: &str) -> Result<Url> {
             "Account queries require a ChatGPT /backend-api upstream.",
         ));
     }
-    // Validate explicit targets against the configured origin first. Copool's
+    // Validate explicit targets against the configured origin first. The
     // compatible usage paths live outside /backend-api on that same origin.
     let mut url = upstream_url(&b.origin().ascii_serialization(), target, false)?;
     if USAGE_ALIASES.contains(&url.path()) {

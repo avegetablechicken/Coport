@@ -1,5 +1,5 @@
 //! Antigravity forwarding: the Cloud Code requests of the Antigravity IDE and
-//! CLI (`agy`), routed by the Google login they carry. As Copool reads it,
+//! CLI (`agy`), routed by the Google login they carry.
 //! Antigravity keeps that login in one item of the OS credential store,
 //! service `gemini` and account `antigravity`, saved by go-keyring: an OAuth
 //! token as JSON (`{"token": {"access_token", "refresh_token", "expiry"}}`),
@@ -162,7 +162,7 @@ pub(crate) fn parse_login(raw: &str) -> Option<Login> {
     let (document, _) = decode_item(raw)?;
     let access_token = access_token(&document)?.to_owned();
     let refresh_token = refresh_token(&document).map(str::to_owned);
-    // Copool records the email of its own sign-ins; Antigravity's do not.
+    // Imported sign-ins may record an email; Antigravity's do not.
     let identity = [
         "/id_token_email",
         "/email",
@@ -242,7 +242,7 @@ pub(crate) fn refresh_token(document: &Value) -> Option<&str> {
 }
 
 /// Puts a renewal's tokens in a login document under the keys and forms it
-/// already uses, as Copool does: a numeric expiry keeps its unit, any other
+/// already uses: a numeric expiry keeps its unit, any other
 /// becomes RFC 3339 in UTC, as Go writes it.
 pub(crate) fn apply_renewal(
     document: &mut Value,
@@ -297,8 +297,8 @@ pub(crate) fn apply_renewal(
 }
 
 /// Antigravity's OAuth client. It is an installed app's: `agy` ships it, so it
-/// is public and confers no access by itself (Copool and OpenQuota send the
-/// same). This source names it only by digest; the proxy learns it from a
+/// is public and confers no access by itself.
+/// This source names it only by digest; the proxy learns it from a
 /// refresh Antigravity sends through it, else from the `agy` executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OAuthClient {
@@ -529,7 +529,7 @@ pub(crate) fn digest(token: &str) -> String {
 }
 
 /// Access tokens issued by refreshes the proxy relayed for a known login.
-/// Apps that renew the saved login themselves, as Copool and OpenQuota do,
+/// Apps that renew the saved login themselves may
 /// keep the new access token privately while the credential store still
 /// holds an older one; Google keeps the refresh token, so the new token is
 /// still that login. Kept in memory as digests until they expire.
@@ -1539,7 +1539,7 @@ mod tests {
         assert_eq!(parse_login(&wrapped), Some(expected));
         let plain = format!("\u{feff}{value}\r\n");
         assert_eq!(parse_login(&plain).unwrap().access_token, "ya29.a");
-        // Copool's sign-ins record the account's email.
+        // Imported sign-ins may record the account's email.
         let named = json!({"token": {"access_token": "a"}, "id_token_email": "Alice@Gmail.com"});
         assert_eq!(
             parse_login(&named.to_string())
