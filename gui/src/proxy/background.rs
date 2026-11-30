@@ -232,6 +232,35 @@ impl BackgroundController {
     pub fn error(&self) -> Option<String> {
         self.error.lock().ok().and_then(|s| s.clone())
     }
+    /// A failed start belongs to the configuration it attempted. Once that
+    /// file changes and validates, neither its message nor a stopped failure
+    /// may describe the new file. Keep a failed phase that still has a daemon
+    /// attached, such as lost contact, because a configuration edit does not
+    /// address it.
+    pub fn clear_config_failure(&self) {
+        let Ok(_submission) = self.submission.lock() else {
+            return;
+        };
+        if self.busy() {
+            return;
+        }
+        let attached = self.daemon_status().is_some();
+        let mut shared = match self.shared.lock() {
+            Ok(shared) => shared,
+            Err(_) => return,
+        };
+        let reset = !attached && matches!(shared.phase, Some(Phase::Failed(_)));
+        if reset {
+            shared.phase = Some(Phase::Stopped);
+        }
+        drop(shared);
+        let had_error = self.error.lock().ok().is_some_and(|error| error.is_some());
+        if !reset && !had_error {
+            return;
+        }
+        replace_cache(&self.error, None);
+        (self.notify)();
+    }
     pub fn probes(&self) -> BTreeMap<String, (Probe, SystemTime)> {
         self.shared
             .lock()
@@ -547,6 +576,93 @@ mod tests {
             .unwrap();
         assert_eq!(result, Err("cannot restart".into()));
         assert_eq!(controller.error().as_deref(), Some("cannot restart"));
+        controller
+            .on_app_exit(true)
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_valid_config_change_clears_a_failed_start_but_not_a_lost_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = BackgroundController::with_daemon(
+            Arc::new(|| {}),
+            dir.path().into(),
+            dir.path().join("missing-daemon"),
+        );
+        // Wait for discovery to finish before manipulating the shared state.
+        controller
+            .operation(Box::new(|_| Ok(())), false)
+            .unwrap()
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        {
+            let mut shared = controller.shared.lock().unwrap();
+            shared.phase = Some(Phase::Failed("Invalid YAML configuration.".into()));
+        }
+        replace_cache(
+            &controller.error,
+            Some("Invalid YAML configuration.".into()),
+        );
+        controller.clear_config_failure();
+        assert!(matches!(controller.phase(), Phase::Stopped));
+        assert_eq!(controller.error(), None);
+
+        // Lost contact still has a daemon status and must remain failed, even
+        // though the start error no longer describes the current file.
+        {
+            let mut shared = controller.shared.lock().unwrap();
+            shared.phase = Some(Phase::Failed("Lost contact".into()));
+        }
+        replace_cache(&controller.error, Some("Lost contact".into()));
+        replace_cache(
+            &controller.status,
+            Some(crate::daemon::Status {
+                pid: 1,
+                version: String::new(),
+                forwarding_restore_supported: false,
+                forwarding_restore: false,
+                forwarding_supported: false,
+                forwarding: None,
+                forwarding_traffic_supported: false,
+                proxy_probe_supported: false,
+                metadata_supported: false,
+                credential_checks_supported: false,
+                passive_account_states_supported: false,
+                device_list_supported: false,
+                port: 8787,
+                allow_external_access: false,
+                data_port: None,
+                uptime_ms: 0,
+                proxy_ca: None,
+                config_path: dir.path().join("config.yaml"),
+                log_path: dir.path().join("proxy.log"),
+                config_modified: None,
+                requests_in_flight: None,
+            }),
+        );
+        controller.clear_config_failure();
+        assert!(matches!(controller.phase(), Phase::Failed(_)));
+        assert_eq!(controller.error(), None);
+
+        // A running daemon keeps running; only its stale start error clears.
+        {
+            let mut shared = controller.shared.lock().unwrap();
+            shared.phase = Some(Phase::Running {
+                port: 8787,
+                since: std::time::Instant::now(),
+            });
+        }
+        replace_cache(
+            &controller.error,
+            Some("Invalid YAML configuration.".into()),
+        );
+        controller.clear_config_failure();
+        assert!(matches!(controller.phase(), Phase::Running { .. }));
+        assert_eq!(controller.error(), None);
         controller
             .on_app_exit(true)
             .unwrap()

@@ -206,6 +206,17 @@ impl Core {
     pub(crate) fn refresh_config(&mut self) {
         self.sync_daemon();
         if self.config.refresh(self.config_path(), false) {
+            // A failed start described the previous file. Once the replacement
+            // validates, clear that stale failure immediately even though the
+            // user still has to start the proxy.
+            if self
+                .config
+                .parsed
+                .as_ref()
+                .is_some_and(|config| config.is_ok())
+            {
+                self.controller.clear_config_failure();
+            }
             if self.attached_pid.is_none() {
                 self.reset_account_probe();
             }
