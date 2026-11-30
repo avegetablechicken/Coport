@@ -93,15 +93,36 @@ function createMenus({ document, window, rerender }) {
       ? `<div class="menu-heading" role="presentation"><strong>${esc(item.heading)}</strong>${item.detail ? `<span>${esc(item.detail)}</span>` : ""}</div>`
       : item
       ? `<button type="button" role="${item.checked == null ? "menuitem" : "menuitemradio"}" tabindex="-1" data-action="${esc(item.action)}"${
-        item.target ? ` data-target="${esc(item.target)}"` : ""}${item.checked == null ? "" : ` aria-checked="${item.checked}"`}>${esc(item.label)}</button>`
+        item.target ? ` data-target="${esc(item.target)}"` : ""}${item.checked == null ? "" : ` aria-checked="${item.checked}"`}${
+        item.keep ? " data-keep" : ""}>${esc(item.label)}</button>`
       : '<div class="menu-separator" role="separator"></div>').join("");
     place(trigger, menu);
     const options = items(menu);
     (last ? options.at(-1) : options.find((el) => el.getAttribute("aria-checked") === "true") ?? options[0])?.focus();
-    // Close before the document's click handler runs the item's action.
+    // Close before the document's click handler runs the item's action. A
+    // `keep` item leaves the menu open, busy, until its action calls `reopen`;
+    // meanwhile no other item runs.
     menu.addEventListener("click", (event) => {
-      if (event.target.closest("[data-action]")) close(true);
+      const item = event.target.closest("[data-action]");
+      if (!item) return;
+      if (menu.getAttribute("aria-busy") === "true") event.stopPropagation();
+      else if (item.hasAttribute("data-keep")) menu.setAttribute("aria-busy", "true");
+      else close(true);
     });
+  }
+  /// Ends a `keep` item's action: redraws what was held back while it ran, then
+  /// opens the menu again on the redrawn trigger `find()` returns as
+  /// `[trigger, show]`, or only focuses it when `show` is false. A menu closed
+  /// meanwhile stays closed.
+  function reopen(find) {
+    if (!open) return;
+    renderPending = false;
+    close();
+    // In the same task as the new menu, so the panel never paints without it.
+    rerender();
+    const [trigger, show] = find() ?? [];
+    if (trigger && show) showMenu(trigger);
+    else trigger?.focus();
   }
   function items(menu) {
     return [...menu.querySelectorAll("button")];
@@ -120,6 +141,7 @@ function createMenus({ document, window, rerender }) {
     close,
     showSelect,
     showMenu,
+    reopen,
     items,
     /// Closes the menu on a press outside it, a scroll elsewhere or a resize.
     install() {

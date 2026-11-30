@@ -1497,6 +1497,8 @@ html.linux.composited .route-tooltip {
 .select-menu button[aria-selected="true"],
 .select-menu button[aria-checked="true"] { font-weight: 600; }
 .action-menu { min-width: 150px; }
+/* A choice that keeps the menu open is being saved. */
+.action-menu[aria-busy="true"] { cursor: progress; }
 .menu-heading {
   display: flex;
   flex-direction: column;

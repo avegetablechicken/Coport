@@ -376,16 +376,19 @@ function trafficReview(c, targets = [], scope = trafficViews.activity?.scope) {
   if (!c.sources?.length) return "";
   const review = c.sources.some((s) => s.reason);
   const unit = scope === "model" ? "call" : "request";
-  const items = c.sources.flatMap((s, i) => {
+  // While any source needs review the menu lists only those, and stays open
+  // after each choice (`keep`) until none is left; ones already chosen drop out.
+  const sources = review ? c.sources.filter((s) => s.reason) : c.sources;
+  const items = sources.flatMap((s, i) => {
     const choose = (target, automatic = false) => JSON.stringify({ service: c.service, name: s.name, base: s.base ?? null, target, automatic });
     const where = [s.name || "No name", s.base?.replace(/^https?:\/\//, "") ?? "No base URL"].join(" · ");
     return [
       i ? null : undefined,
       { heading: where, detail: `${s.reason ? MATCH_REASONS[s.reason] : "Assigned by you"} · ${s.requests} ${unit}${s.requests === 1 ? "" : "s"}` },
       ...targets.filter((t) => t.service === c.service).map((t) => ({
-        label: t.label, action: "traffic-assign", target: choose({ name: t.name, base: t.base }), checked: c.credential === t.label,
+        label: t.label, action: "traffic-assign", target: choose({ name: t.name, base: t.base }), checked: c.credential === t.label, keep: review,
       })),
-      { label: "Unidentified", action: "traffic-assign", target: choose(null), checked: c.credential === "Unidentified" },
+      { label: "Unidentified", action: "traffic-assign", target: choose(null), checked: c.credential === "Unidentified", keep: review },
       !s.reason && { label: "Match Automatically", action: "traffic-assign", target: choose(null, true) },
     ];
   }).filter((item) => item !== undefined && item !== false);
@@ -393,5 +396,6 @@ function trafficReview(c, targets = [], scope = trafficViews.activity?.scope) {
     ? "Some requests here were matched to a renamed, changed or unknown configuration. Choose where they belong."
     : "Requests here were assigned by you.";
   return `<button type="button" class="icon-btn more traffic-review${review ? " review" : ""}" data-menu="${esc(JSON.stringify(items))}"
+    data-review="${esc(JSON.stringify([c.service, c.credential]))}"
     aria-label="${esc(label)}" title="${esc(label)}" aria-haspopup="menu" aria-expanded="false">${review ? ICON.warning : ICON.more}</button>`;
 }

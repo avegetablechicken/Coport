@@ -104,3 +104,89 @@ test("a select menu as wide as its trigger stays right-aligned under it", () => 
   context.createMenus({ document, window: { innerWidth: 300, innerHeight: 400 }, rerender() {} }).showSelect(trigger);
   assert.equal(menu.style.left, "50px");
 });
+
+/// An action menu of `items` opened through the panel's menus, with the
+/// handler its clicks reach and the rerenders it ran.
+function actionMenu(items) {
+  const listeners = {};
+  const attrs = {};
+  const document = { activeElement: null, body: { append() {} } };
+  const menu = {
+    style: {},
+    set innerHTML(_) {},
+    querySelectorAll: () => [],
+    setAttribute: (name, value) => { attrs[name] = value; },
+    getAttribute: (name) => attrs[name] ?? null,
+    addEventListener: (type, handler) => { listeners[type] = handler; },
+    getBoundingClientRect: () => ({ width: 120, height: 80 }),
+    remove() {},
+  };
+  document.createElement = () => menu;
+  const trigger = (name) => ({
+    name,
+    dataset: { menu: JSON.stringify(items) },
+    getAttribute: () => "Review",
+    setAttribute() {},
+    removeAttribute() {},
+    getBoundingClientRect: () => ({ width: 20, right: 200, bottom: 20 }),
+    focus() { document.activeElement = this; },
+    isConnected: true,
+  });
+  const microtasks = [];
+  const context = scripts.load(scripts.sandbox({ queueMicrotask: (fn) => microtasks.push(fn) }), "panel_format.js", "menus.js");
+  const rerendered = [];
+  const menus = context.createMenus({ document, window: { innerWidth: 300, innerHeight: 400 }, rerender: () => rerendered.push(true) });
+  const first = trigger("first");
+  menus.showMenu(first);
+  /// Clicks an item; whether the click reaches the document's handler.
+  const click = (keep) => {
+    let reached = true;
+    const item = { hasAttribute: (name) => name === "data-keep" && keep };
+    listeners.click({ target: { closest: () => item }, stopPropagation: () => { reached = false; } });
+    return reached;
+  };
+  return { attrs, document, first, menus, microtasks, rerendered, click, trigger };
+}
+
+test("a kept choice leaves its menu open and busy, and blocks another", () => {
+  const m = actionMenu([{ label: "main", action: "traffic-assign", keep: true }]);
+  assert.equal(m.click(true), true);
+  assert.equal(m.menus.current()?.trigger, m.first);
+  assert.equal(m.attrs["aria-busy"], "true");
+  assert.equal(m.click(true), false);
+  assert.equal(m.menus.current()?.trigger, m.first);
+});
+
+test("reopen redraws at once and opens the menu on the redrawn trigger", () => {
+  const m = actionMenu([{ label: "main", action: "traffic-assign", keep: true }]);
+  m.click(true);
+  m.menus.holdRender();
+  const next = m.trigger("next");
+  m.menus.reopen(() => [next, true]);
+  assert.equal(m.rerendered.length, 1);
+  assert.equal(m.microtasks.length, 0);
+  assert.equal(m.menus.current()?.trigger, next);
+});
+
+test("reopen with nothing left to review only focuses the trigger", () => {
+  const m = actionMenu([{ label: "main", action: "traffic-assign", keep: true }]);
+  m.click(true);
+  const next = m.trigger("next");
+  m.menus.reopen(() => [next, false]);
+  assert.equal(m.menus.current(), null);
+  assert.equal(m.document.activeElement, next);
+});
+
+test("a menu closed while its choice ran is not reopened", () => {
+  const m = actionMenu([{ label: "main", action: "traffic-assign", keep: true }]);
+  m.click(true);
+  m.menus.close();
+  m.menus.reopen(() => [m.trigger("next"), true]);
+  assert.equal(m.menus.current(), null);
+});
+
+test("an ordinary choice closes its menu", () => {
+  const m = actionMenu([{ label: "Copy", action: "copy" }]);
+  assert.equal(m.click(false), true);
+  assert.equal(m.menus.current(), null);
+});

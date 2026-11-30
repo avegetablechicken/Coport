@@ -355,16 +355,29 @@ test('review menu offers current configurations and Unidentified for each change
   const html = context.trafficReview(group, targets);
   assert.match(html, /class="icon-btn more traffic-review review"/);
   const items = JSON.parse(html.match(/data-menu="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
-  assert.deepEqual(items.map((i) => i && (i.heading ?? i.label)), [
-    'old · api.example.com/v1', 'main', 'Unidentified', null, 'kept · No base URL', 'main', 'Unidentified', 'Match Automatically',
-  ]);
+  // While a source needs review, ones already chosen are not offered again.
+  assert.deepEqual(items.map((i) => i && (i.heading ?? i.label)), ['old · api.example.com/v1', 'main', 'Unidentified']);
   assert.equal(items[0].detail, 'Same base URL, different name · 2 requests');
   assert.equal(items[1].checked, true);
   assert.deepEqual(JSON.parse(items[2].target), { service: 'Codex', name: 'old', base: 'https://api.example.com/v1', target: null, automatic: false });
-  assert.deepEqual(JSON.parse(items[5].target).target, { name: 'main', base: 'https://api.example.com/v1' });
-  assert.equal(JSON.parse(items[7].target).automatic, true);
-  // Choices already made show no warning; groups without sources show nothing.
-  assert.doesNotMatch(context.trafficReview({ ...group, sources: [group.sources[1]] }, targets), /traffic-review review/);
+  // Each review choice keeps the menu open for the next source.
+  assert.ok(items.slice(1).every((i) => i.keep === true));
+  assert.deepEqual(JSON.parse(html.match(/data-review="([^"]*)"/)[1].replace(/&quot;/g, '"')), ['Codex', 'main']);
+  // Several changed sources: each is listed, separated.
+  const several = context.trafficReview({ ...group, sources: [group.sources[0], { ...group.sources[0], name: 'older' }, group.sources[1]] }, targets);
+  const listed = JSON.parse(several.match(/data-menu="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+  assert.deepEqual(listed.map((i) => i && (i.heading ?? i.label)), [
+    'old · api.example.com/v1', 'main', 'Unidentified', null, 'older · api.example.com/v1', 'main', 'Unidentified',
+  ]);
+  // Choices already made show no warning, and each can be changed back; the
+  // menu closes after one. Groups without sources show nothing.
+  const done = context.trafficReview({ ...group, sources: [group.sources[1]] }, targets);
+  assert.doesNotMatch(done, /traffic-review review/);
+  const chosen = JSON.parse(done.match(/data-menu="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+  assert.deepEqual(chosen.map((i) => i && (i.heading ?? i.label)), ['kept · No base URL', 'main', 'Unidentified', 'Match Automatically']);
+  assert.deepEqual(JSON.parse(chosen[1].target).target, { name: 'main', base: 'https://api.example.com/v1' });
+  assert.equal(JSON.parse(chosen[3].target).automatic, true);
+  assert.ok(chosen.slice(1).every((i) => !i.keep));
   assert.equal(context.trafficReview(credential('main', 3), targets), '');
 });
 test('Models charts draw one baseline for every bucket without reported tokens', () => {

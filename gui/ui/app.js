@@ -450,9 +450,20 @@ async function act(action, el) {
       activityLog.filter = el.dataset.filter;
       await activityLog.load();
       break;
-    case "traffic-assign":
+    case "traffic-assign": {
+      // A review choice keeps its menu open: once the traffic is redrawn, the
+      // same account's menu returns with the sources still to review, if any.
+      const trigger = menus.current()?.trigger;
+      const key = trigger?.dataset.review;
+      const same = () => [...document.querySelectorAll(".traffic-review")].filter((t) => t.dataset.review === key);
+      const index = key ? same().indexOf(trigger) : -1;
       await assignTraffic(JSON.parse(el.dataset.target));
+      menus.reopen(() => {
+        const next = index < 0 ? null : same()[index];
+        return [next, !!next?.classList.contains("review")];
+      });
       break;
+    }
     case "traffic-review": {
       const first = document.querySelector(".traffic-review.review");
       first?.scrollIntoView({ block: "center", behavior: "smooth" });
