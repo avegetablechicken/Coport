@@ -84,6 +84,55 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test(start_paused = true)]
+    async fn codex_reports_accept_dotenv_keys_and_distinguish_undefined_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let variable = "COPORT_DOTENV_REPORT_TEST_KEY_9381";
+        assert!(std::env::var_os(variable).is_none());
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, format!("{variable}=synthetic-test-token\n")).unwrap();
+        let config = Config::parse(&format!(
+            "listen_port: 8787\nrequest_timeout_seconds: 3\ncodex:\n  homes: [{}]\n  routing:\n    api_key:\n      My Server: none\n",
+            serde_json::to_string(dir.path()).unwrap()
+        )).unwrap();
+        let server = Server::new(config, Arc::new(Logger::new(dir.path().join("log"))));
+
+        // A key in .env alone cannot associate a missing provider with its upstream.
+        let reports = server.credential_reports().await;
+        assert!(!reports[0].ok);
+        assert!(
+            reports[0]
+                .reason
+                .as_ref()
+                .unwrap()
+                .contains("undefined provider")
+        );
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[model_providers.'My Server']\nenv_key = '{variable}'\nbase_url = 'https://example.invalid/v1'\n"),
+        ).unwrap();
+        tokio::time::advance(INTERVAL).await;
+        let reports = server.credential_reports().await;
+        assert!(reports[0].ok, "{:?}", reports[0].reason);
+        assert!(reports[0].reason.is_none());
+        let route = server
+            .config
+            .resolve(Some("Bearer synthetic-test-token"), false)
+            .await
+            .unwrap();
+        assert_eq!(route.upstream(), "https://example.invalid/v1");
+        assert!(std::env::var_os(variable).is_none());
+
+        // Empty values still warn; correcting the file clears the next report.
+        std::fs::write(&dotenv, format!("{variable}=\n")).unwrap();
+        tokio::time::advance(INTERVAL).await;
+        assert!(!server.credential_reports().await[0].ok);
+        std::fs::write(&dotenv, format!("{variable}=replacement-test-token\n")).unwrap();
+        tokio::time::advance(INTERVAL).await;
+        assert!(server.credential_reports().await[0].ok);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn monitor_rechecks_failures_and_successes_without_gui_requests() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("sample.json");

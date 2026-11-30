@@ -247,6 +247,8 @@ API and is rejected. The same check applies to a custom provider when its
 credential is selected.
 Other selectors first match Codex provider IDs; otherwise they are treated
 as environment variable names and may reverse-match a provider by `env_key`.
+Provider IDs must be defined in a configured home's `config.toml`; a key in
+`.env` alone does not associate an undefined provider ID with that key or upstream.
 Multiple reverse matches are rejected. The built-in `openai` provider and unmatched
 variables use `codex.base_url.api_key`; custom providers use the `base_url` in
 Codex's `config.toml`, including supported explicit local wrapper URLs.

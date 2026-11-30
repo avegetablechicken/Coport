@@ -213,6 +213,11 @@ impl Provider {
         let selector = self.selector.as_str();
         let selected_env = (!defs.contains_key(selector)).then_some(selector);
         let definition = self.definition(&defs)?;
+        if definition.is_none() && crate::config::validate_env(selector).is_err() {
+            return Err(Error::config(
+                "Codex API Key route names an undefined provider, not a valid environment variable. Check model_providers in the configured Codex homes' config.toml.",
+            ));
+        }
         let var = selected_env.or(definition.and_then(|(_, d)| d.env_key.as_deref()));
         let (token, account_id) = if let Some(var) = var {
             (
