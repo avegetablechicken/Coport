@@ -105,10 +105,11 @@ impl Codex {
         for home in &self.homes {
             let defs = definitions(Some(&expand(home)))?;
             // The built-in OpenAI definition is the ordinary API-key route.
-            // Custom provider IDs and their env_key selectors share a type.
+            // An env_key selector remains an API key even when its upstream
+            // comes from a custom provider definition.
             if provider
                 .definition(&defs)?
-                .is_some_and(|(id, _)| id != "openai")
+                .is_some_and(|(id, _)| id == selector && id != "openai")
             {
                 return Ok("provider");
             }

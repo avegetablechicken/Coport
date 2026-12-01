@@ -93,7 +93,7 @@ experimental_bearer_token = "bearer-secret"
         ))
         .unwrap();
         assert_eq!(config.codex.api_key_kind("custom").unwrap(), "provider");
-        assert_eq!(config.codex.api_key_kind("CUSTOM_KEY").unwrap(), "provider");
+        assert_eq!(config.codex.api_key_kind("CUSTOM_KEY").unwrap(), "api_key");
         assert_eq!(config.codex.api_key_kind("OTHER_KEY").unwrap(), "api_key");
         assert_eq!(
             config.codex.api_key_kind("OPENAI_API_KEY").unwrap(),
