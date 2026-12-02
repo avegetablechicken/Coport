@@ -411,7 +411,7 @@ test('Models shows the average first token time before Avg. Time where this devi
   scripts.under(context, 'home_page.js');
   const local = { service: 'Codex', credential: 'work', requests: 3, errors: 0, avgMs: 4000, firstTokenMs: 300, firstTokenTotalMs: 600, firstTokenSamples: 2, forwardedFirstTokenTotalMs: 600, forwardedFirstTokenSamples: 2, bytes: 9, tokenCounts: [1], counts: [3], errorCounts: [0], credentials: [], start: 0, end: 60000, bucketMinutes: 1 };
   for (const html of [context.accountRow(local, 'model', local), context.trafficSummary(local, 'model')]) {
-    assert.match(html, /<Error Rate=[^>]*>\s*<First Token=300 ms>\s*<Avg\. Time=4000 ms>\s*<Output TPS<span[^>]*>!<\/span>=—>/);
+    assert.match(html, /<Error Rate=[^>]*>\s*<First Token=300 ms>\s*<Avg\. Time=4000 ms>\s*<Output TPS=—>/);
     assert.doesNotMatch(html, /Received/);
   }
   // No streamed output is unknown, not zero.
@@ -797,8 +797,9 @@ test('Output TPS warning tooltip adds the total-duration rate without changing t
   assert.match(html, />!<\/span><value>66\.6 tok\/s<\/value>$/);
   for (const fields of [{ outputTpsFromStart: null }, { outputTpsFromStart: undefined }, { outputTpsFromStart: NaN }, { outputTpsFromStart: Infinity }]) {
     const unknown = context.outputTpsStat({ ...stats, ...fields }, 'model');
-    assert.match(unknown, /data-tip="From request start instead of the first token: —\."/);
+    assert.doesNotMatch(unknown, /info-tip|data-tip|aria-label/);
     assert.match(unknown, /<value>66\.6 tok\/s<\/value>$/);
+    assert.equal(context.outputTpsStat({ ...fields, outputTps: null }, 'model'), 'Output TPS<value>—</value>');
   }
   const merged = { outputTpsFromStart: 40, outputTps: 49.75 };
   assert.match(context.outputTpsStat(merged, 'model'), /data-tip="From request start instead of the first token: 40\.0 tok\/s\."/);

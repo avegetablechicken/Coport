@@ -191,7 +191,7 @@ test('each device renders full Traffic metrics and an offline peer leaves other 
   assert.equal((html.match(/Calls:5/g) || []).length, 2);
   // A peer's card says how recent its data is; this device's is live.
   assert.equal((html.match(/Data through/g) || []).length, 1);
-  for (const metric of ['Error Rate:20%', 'Avg. Time:200 ms', 'Output TPS<span', '</span>:50.0 tok/s', 'Input Tokens:100', 'Hit Rate:0.3', 'traffic-share', 'class="chart"']) assert.ok(html.includes(metric), metric);
+  for (const metric of ['Error Rate:20%', 'Avg. Time:200 ms', 'Output TPS:50.0 tok/s', 'Input Tokens:100', 'Hit Rate:0.3', 'traffic-share', 'class="chart"']) assert.ok(html.includes(metric), metric);
   assert.doesNotMatch(html, /Received/);
   assert.match(html, /Offline/); assert.match(html, /Traffic unavailable/);
 });
