@@ -96,9 +96,11 @@ function outputTpsStat(stats, scope, key = "output-tps") {
   if (scope !== "model") return "";
   const average = stats.outputTpsFromStart;
   const averageText = Number.isFinite(average) ? average.toFixed(1) + " tok/s" : "—";
-  const tip = `From request start instead of the first token: ${averageText}.`;
+  const measured = Number.isFinite(stats.outputTps);
+  const tip = `From request start instead of the first token: ${averageText}.`
+    + (measured ? "" : " Streaming TPS is unavailable: no measured interval from first streamed token to completion.");
   const label = `Output TPS<span class="info-tip stat-tip" tabindex="0" data-tip-key="${tooltipScopeKey(key)}" data-tip="${esc(tip)}" aria-label="${esc(tip)}">${ICON.warning}</span>`;
-  const value = stats.outputTps == null || !Number.isFinite(stats.outputTps) ? "—" : stats.outputTps.toFixed(1) + " tok/s";
+  const value = !measured ? "—" : stats.outputTps.toFixed(1) + " tok/s";
   return stat(label, value);
 }
 /// An error rate as every view shows it: a little is never 0% and nearly all

@@ -809,6 +809,14 @@ test('Output TPS warning tooltip adds the total-duration rate without changing t
   assert.equal(keyOf(first), keyOf(context.outputTpsStat(merged, 'model', identity)));
   assert.notEqual(keyOf(first), keyOf(context.outputTpsStat(stats, 'model', JSON.stringify(['account', 'remote', 'Codex', 'private@example.test']))));
 });
+test('Output TPS explains missing stream timing while retaining the request-start rate', () => {
+  const context = setup('model');
+  context.stat = (label, value) => `${label}<value>${value}</value>`;
+  const html = context.outputTpsStat({ outputTps: null, outputTpsFromStart: 4.2 }, 'model');
+  assert.match(html, /From request start instead of the first token: 4\.2 tok\/s\./);
+  assert.match(html, /Streaming TPS is unavailable: no measured interval from first streamed token to completion\./);
+  assert.match(html, /<value>—<\/value>$/);
+});
 test('an unchanged view reuses its markup', () => {
   const context = setup('all');
   loadSharedViews(context);

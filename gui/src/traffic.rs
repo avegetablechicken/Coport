@@ -68,7 +68,7 @@ fn lifecycle_rank(entry: &Entry) -> u8 {
 }
 
 /// The fields traffic reads from log records; file summaries keep only these.
-const FIELDS: [&str; 22] = [
+const FIELDS: [&str; 23] = [
     "account_id",
     "credential_ref",
     "account_label",
@@ -91,6 +91,7 @@ const FIELDS: [&str; 22] = [
     "first_token_ms",
     "forwarded_first_token_ms",
     "location_cooldown_actual_ms",
+    "response_streaming",
 ];
 
 /// A request or model call merged from its lifecycle records. The most
@@ -922,9 +923,26 @@ fn aggregate(
         || (e.event == "request_finished" && is_historical_http_call(e)))
         && !e.is_error()
         && !e.status().is_some_and(|status| status >= 400);
-    let forwarded = token("forwarded_first_token_ms")
-        .filter(|ms| token("first_token_ms").is_some_and(|first| *ms <= first));
-    if let Some(ms) = token("first_token_ms").filter(|_| successful_call) {
+    // Older observers mislabeled buffered Gemini completion as first output.
+    // Its non-streaming endpoint is unambiguous, even in historical records.
+    let buffered_gemini = e
+        .get("path")
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .is_some_and(|path| path.ends_with(":generateContent"));
+    // New records carry observed framing for every HTTP protocol. The endpoint
+    // fallback only repairs old Gemini records; mixed-mode endpoints cannot
+    // reveal whether a historical response was streamed.
+    let streaming = match e.get("response_streaming") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => !buffered_gemini,
+    };
+    let first = token("first_token_ms").filter(|_| streaming);
+    let forwarded =
+        token("forwarded_first_token_ms").filter(|ms| first.is_some_and(|first| *ms <= first));
+    if let Some(ms) = first.filter(|_| successful_call) {
         // Select a timing for each call before adding it. Choosing a whole
         // forwarded-only aggregate would silently discard historic samples.
         count(&mut group.first_token_total_ms, forwarded.unwrap_or(ms));
@@ -941,11 +959,8 @@ fn aggregate(
     // Use paired measurements, never divide all usage by timings from only
     // some calls. Active, failed and non-streaming calls have no output rate.
     if successful_call
-        && let (Some(output), Some(first), Some(duration)) = (
-            output.filter(|n| *n > 1),
-            token("first_token_ms"),
-            e.duration_ms(),
-        )
+        && let (Some(output), Some(first), Some(duration)) =
+            (output.filter(|n| *n > 1), first, e.duration_ms())
         && let Some(duration) = duration.checked_sub(first).filter(|ms| *ms > 0)
     {
         // The first token precedes the measured interval. Request completion
@@ -3385,6 +3400,83 @@ mod tests {
         assert_eq!(traffic.stats.forwarded_first_token_total_ms, Some(300));
         assert_eq!(traffic.stats.cooldown_samples, Some(1));
         assert_eq!(traffic.stats.cooldown_total_ms, Some(100));
+    }
+
+    #[test]
+    fn response_framing_controls_timings_for_every_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.log");
+        let at = (Local::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        for (service, endpoint) in [
+            ("codex", "/v1/responses"),
+            ("claude", "/v1/messages"),
+            ("grok", "/v1/chat/completions"),
+            ("antigravity", "/v1internal:generateContent"),
+        ] {
+            for streaming in [false, true] {
+                // Explicit framing takes precedence even over legacy endpoint
+                // inference, and survives the per-file summary cache.
+                let row = serde_json::json!({
+                    "timestamp":at, "event":"model_call_finished", "model_call_id":"call",
+                    "method":"POST", "service":service, "path":endpoint, "status":"200",
+                    "response_streaming":streaming.to_string(), "output_tokens":"101",
+                    "first_token_ms":"1000", "forwarded_first_token_ms":"900", "duration_ms":"3000"
+                });
+                std::fs::write(&path, format!("{row}\n")).unwrap();
+                for _ in 0..2 {
+                    let view = read(&path, 30, &BTreeMap::new(), TrafficScope::Model).unwrap();
+                    assert_eq!(
+                        view.metrics.first_token_ms,
+                        streaming.then_some(900),
+                        "{service}"
+                    );
+                    assert_eq!(
+                        view.metrics.output_tps,
+                        streaming.then_some(50.0),
+                        "{service}"
+                    );
+                    assert_eq!(view.metrics.output_tps_from_start, Some(101_000.0 / 3000.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_gemini_history_does_not_supply_streaming_timings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.log");
+        let at = (Local::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        // A one-millisecond parsing tail must not turn a buffered response
+        // into an apparent 13,000 tok/s streaming measurement either.
+        for duration in [1751, 1752] {
+            let buffered = serde_json::json!({
+                "timestamp":at, "event":"model_call_finished", "model_call_id":"buffered",
+                "method":"POST", "service":"antigravity", "status":"200",
+                "path":"/antigravity/https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent?alt=json",
+                "output_tokens":"14", "first_token_ms":"1751", "forwarded_first_token_ms":"1669",
+                "duration_ms":duration.to_string()
+            }).to_string();
+            std::fs::write(&path, format!("{buffered}\n")).unwrap();
+            let read = || read(&path, 30, &BTreeMap::new(), TrafficScope::Model).unwrap();
+            let traffic = read();
+            assert_eq!(traffic.metrics.first_token_ms, None);
+            assert_eq!(traffic.metrics.output_tps, None);
+            assert_eq!(
+                traffic.metrics.output_tps_from_start,
+                Some(14_000.0 / duration as f64)
+            );
+            let streamed = serde_json::json!({
+                "timestamp":at, "event":"model_call_finished", "model_call_id":"streamed",
+                "method":"POST", "service":"antigravity", "status":"200",
+                "path":"/antigravity/v1internal:streamGenerateContent",
+                "output_tokens":"101", "first_token_ms":"1000", "duration_ms":"3000"
+            });
+            std::fs::write(&path, format!("{buffered}\n{streamed}\n")).unwrap();
+            let traffic = read();
+            assert_eq!(traffic.stats.requests, 2);
+            assert_eq!(traffic.metrics.first_token_ms, Some(1000));
+            assert_eq!(traffic.metrics.output_tps, Some(50.0));
+        }
     }
 
     #[test]

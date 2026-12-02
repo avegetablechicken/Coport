@@ -535,7 +535,7 @@ impl HttpParser {
                     .strip_suffix(b"\r")
                     .unwrap_or(self.buffer.strip_suffix(b"\n").unwrap());
                 if line.is_empty() {
-                    observe_http_json(&self.data, &mut self.observation);
+                    observe_http_json(&self.data, &mut self.observation, true);
                     self.data.clear();
                 } else if let Some(data) = line.strip_prefix(b"data:") {
                     let data = data.strip_prefix(b" ").unwrap_or(data);
@@ -569,7 +569,7 @@ impl HttpParser {
         if self.sse == Some(true) {
             self.parse(b"\n\n");
         } else {
-            observe_http_json(&self.buffer, &mut self.observation);
+            observe_http_json(&self.buffer, &mut self.observation, false);
         }
     }
 }
@@ -593,7 +593,9 @@ impl std::io::Write for HttpParser {
         Ok(())
     }
 }
-fn observe_http_json(bytes: &[u8], log: &mut HttpObservation) {
+fn observe_http_json(bytes: &[u8], log: &mut HttpObservation, streaming: bool) {
+    // Record the observed body framing, independent of app, endpoint or headers.
+    log.field("response_streaming", streaming);
     if bytes == b"[DONE]" {
         if log
             .fields
@@ -606,7 +608,7 @@ fn observe_http_json(bytes: &[u8], log: &mut HttpObservation) {
         return;
     }
     match serde_json::from_slice::<Envelope>(bytes) {
-        Ok(event) => observe_event(event, log),
+        Ok(event) => observe_event(event, log, streaming),
         // Several complete events can arrive in one message. Like sub2api, read
         // them only when every part is a typed event, and at most 16 of them.
         Err(_) => {
@@ -619,7 +621,7 @@ fn observe_http_json(bytes: &[u8], log: &mut HttpObservation) {
                     && events.iter().all(|e| !e.kind.trim().is_empty())
                 {
                     for event in events {
-                        observe_event(event, log);
+                        observe_event(event, log, streaming);
                     }
                 }
             }
@@ -629,7 +631,7 @@ fn observe_http_json(bytes: &[u8], log: &mut HttpObservation) {
 
 const MAX_CONCATENATED_EVENTS: usize = 16;
 
-fn observe_event(event: Envelope, log: &mut HttpObservation) {
+fn observe_event(event: Envelope, log: &mut HttpObservation, streaming: bool) {
     event.apply(&mut log.fields);
     if (event.kind.starts_with("response.")
         || event.kind == "message_start"
@@ -638,9 +640,10 @@ fn observe_event(event: Envelope, log: &mut HttpObservation) {
     {
         log.field("model_outcome", "running");
     }
-    if (event.kind.ends_with(".delta")
-        || event.kind == "content_block_delta"
-        || event.chunk_output())
+    if streaming
+        && (event.kind.ends_with(".delta")
+            || event.kind == "content_block_delta"
+            || event.chunk_output())
         && !log.fields.contains_key("first_token_ms")
     {
         log.field("first_token_ms", log.started.elapsed().as_millis());
@@ -650,7 +653,9 @@ fn observe_event(event: Envelope, log: &mut HttpObservation) {
         if !log.fields.contains_key("model_outcome") {
             log.field("model_outcome", "running");
         }
-        if !log.fields.contains_key("first_token_ms") {
+        // A buffered JSON response is observed only at completion; that is
+        // not a measurement of its first generated token.
+        if streaming && !log.fields.contains_key("first_token_ms") {
             log.field("first_token_ms", log.started.elapsed().as_millis());
         }
         if let Some(reason) = gemini.finish_reason().filter(|r| safe_label(r)) {
@@ -1662,6 +1667,50 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn first_token_requires_streamed_output_for_every_http_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = json!({"candidates":[{"content":{"parts":[{"text":"Hi"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":14}});
+        let responses = json!({"id":"r","usage":{"input_tokens":9,"output_tokens":14}});
+        for (protocol, body, events) in [
+            ("Responses", responses.to_string(), vec![
+                json!({"type":"response.output_text.delta","delta":"Hi"}),
+                json!({"type":"response.completed","response":responses}),
+            ]),
+            ("Messages", json!({"type":"message","usage":{"input_tokens":9,"output_tokens":14}}).to_string(), vec![
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}),
+                json!({"type":"message_stop","usage":{"input_tokens":9,"output_tokens":14}}),
+            ]),
+            ("Chat Completions", json!({"object":"chat.completion","usage":{"prompt_tokens":9,"completion_tokens":14}}).to_string(), vec![
+                json!({"object":"chat.completion.chunk","choices":[{"delta":{"content":"Hi"}}],
+                    "usage":{"prompt_tokens":9,"completion_tokens":14}}),
+            ]),
+            ("Gemini", gemini.to_string(), vec![gemini.clone()]),
+            ("Wrapped Gemini", json!({"response":gemini}).to_string(), vec![json!({"response":gemini})]),
+        ] {
+            for streaming in [false, true] {
+                let mut log = log_at(&dir.path().join("proxy.log"));
+                log.started = Instant::now() - std::time::Duration::from_millis(1751);
+                log.field("upstream_started_ms", 82);
+                // Sniff actual SSE even without a matching Content-Type.
+                let mut observer = HttpObserver::new(false, None, &mut log);
+                if streaming {
+                    for event in &events {
+                        observer.feed(format!("data: {event}\n\n").as_bytes(), &mut log);
+                    }
+                } else {
+                    observer.feed(body.as_bytes(), &mut log);
+                }
+                observer.finish(&mut log);
+                assert_eq!(log.fields["output_tokens"], "14", "{protocol}");
+                assert_eq!(log.fields["response_streaming"], streaming.to_string(), "{protocol}");
+                assert_eq!(log.fields.contains_key("first_token_ms"), streaming, "{protocol}");
+                assert_eq!(log.fields.contains_key("forwarded_first_token_ms"), streaming, "{protocol}");
+            }
+        }
+    }
+
     #[test]
     fn gemini_responses_cut_short_are_incomplete() {
         let dir = tempfile::tempdir().unwrap();
