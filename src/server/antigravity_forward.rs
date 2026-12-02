@@ -98,7 +98,7 @@ impl Server {
         }
         RouteRecord {
             account_id: route.identity.as_ref().map(|i| i.email.clone()),
-            account_label: settings.account_label(route.saved, route.identity.as_ref()),
+            account_label: settings.account_label(route.identity.as_ref()),
             configured: route.configured,
             ..Default::default()
         }
@@ -200,7 +200,7 @@ impl Server {
         for identity in self.antigravity_identities.accounts() {
             if let Some(label) = settings
                 .mapped_key(&identity)
-                .or_else(|| crate::identity::routing_account_label(&settings.routing, "", &[], ""))
+                .or_else(|| crate::identity::routing_account_label(&settings.routing, "", &[]))
             {
                 labels
                     .entry(("Antigravity".into(), identity.email))

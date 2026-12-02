@@ -239,7 +239,7 @@ impl Config {
     pub(crate) async fn codex_logins(&self) -> Vec<crate::route_activation::Login> {
         use crate::route_activation::Login;
         let mut logins = Vec::new();
-        for (source, account) in self.codex.account_sources() {
+        for account in self.codex.account_sources() {
             match self
                 .codex
                 .account_identity_with_shell(&account, false)
@@ -250,7 +250,6 @@ impl Config {
                         &self.codex.routing,
                         &identity.account_id,
                         &identity.usernames,
-                        &source,
                     )
                     .map(Login::Active),
                 ),
@@ -269,11 +268,7 @@ impl Config {
         account.contains_key(&identity.account_id)
             || identity.usernames.iter().any(|u| account.contains_key(u))
     }
-    pub fn account_choice(
-        &self,
-        identity: &Identity,
-        source: Option<&str>,
-    ) -> Result<crate::config::Choice> {
+    pub fn account_choice(&self, identity: &Identity) -> Result<crate::config::Choice> {
         self.codex
             .routing
             .account
@@ -284,7 +279,6 @@ impl Config {
                     .iter()
                     .find_map(|u| self.codex.routing.account.get(u))
             })
-            .or_else(|| source.and_then(|s| self.codex.routing.account.get(s)))
             .or(self.codex.routing.account_default())
             .cloned()
             .ok_or(Error::config(
@@ -294,9 +288,9 @@ impl Config {
     pub(crate) async fn check_codex_credentials(&self) -> Result<()> {
         let mut keys = HashSet::new();
         if self.codex.account_auth_file_only {
-            for (label, source) in &self.codex.account_sources() {
+            for source in &self.codex.account_sources() {
                 let i = self.codex.account_identity(source).await?;
-                self.account_choice(&i, Some(label))?;
+                self.account_choice(&i)?;
                 if !keys.insert(i.token) {
                     return Err(Error::config("Multiple routes have the same credential."));
                 }

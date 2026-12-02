@@ -288,7 +288,7 @@ impl Config {
         allow_shell: bool,
     ) -> BTreeMap<(String, String), String> {
         let mut labels = BTreeMap::new();
-        for (source, account) in self.codex.account_sources() {
+        for account in self.codex.account_sources() {
             if let Ok(identity) = self
                 .codex
                 .account_identity_with_shell(&account, allow_shell)
@@ -298,7 +298,6 @@ impl Config {
                     &self.codex.routing,
                     &identity.account_id,
                     &identity.usernames,
-                    &source,
                 ) {
                     labels.insert(("Codex".into(), identity.account_id), selector);
                 }
@@ -337,13 +336,12 @@ impl Config {
                 }
             }
         }
-        for (source, account) in self.claude.account_sources() {
+        for account in self.claude.account_sources() {
             if let Some(identity) = account.claude_identity() {
                 if let Some(selector) = routing_account_label(
                     &self.claude.routing,
                     &identity.account_id,
                     &identity.usernames,
-                    &source,
                 ) {
                     labels.insert(("Claude".into(), identity.account_id), selector);
                 }
@@ -429,11 +427,9 @@ pub(crate) fn routing_account_label(
     routing: &crate::config::Routing,
     id: &str,
     usernames: &[String],
-    source: &str,
 ) -> Option<String> {
     std::iter::once(id)
         .chain(usernames.iter().map(String::as_str))
-        .chain(std::iter::once(source))
         .find(|name| routing.account.contains_key(*name))
         .map(str::to_owned)
         .or_else(|| {

@@ -423,37 +423,27 @@ impl Grok {
         })
     }
 
-    /// The route key of an account: its own route, then `default` for a
-    /// saved login, then `account_fallback`, then `fallback`.
-    pub(crate) fn account_label(&self, identity: &GrokIdentity, saved: bool) -> Option<String> {
+    /// The route key of an account: its own route, then `account_fallback`,
+    /// then `fallback`.
+    pub(crate) fn account_label(&self, identity: &GrokIdentity) -> Option<String> {
         self.mapped_key(identity)
-            .or_else(|| {
-                (saved && self.routing.account.contains_key("default")).then(|| "default".into())
-            })
-            .or_else(|| crate::identity::routing_account_label(&self.routing, "", &[], ""))
+            .or_else(|| crate::identity::routing_account_label(&self.routing, "", &[]))
     }
 
     /// The route of xAI sign-in requests no saved credential names: the
     /// discovery document a renewal reads first, and a device sign-in. They
     /// take the first saved login's account route (an account renewing
-    /// itself, or signing in again), else `default`, `account_fallback` or
-    /// `fallback`.
+    /// itself, or signing in again), else `account_fallback` or `fallback`.
     pub(crate) fn issuer_route(&self) -> Result<(&Choice, String)> {
         let (logins, _) = self.logins();
         logins
             .iter()
-            .find_map(|login| self.account_label(&login.identity, true))
-            .or_else(|| {
-                self.routing
-                    .account
-                    .contains_key("default")
-                    .then(|| "default".into())
-            })
-            .or_else(|| crate::identity::routing_account_label(&self.routing, "", &[], ""))
+            .find_map(|login| self.account_label(&login.identity))
+            .or_else(|| crate::identity::routing_account_label(&self.routing, "", &[]))
             .and_then(|label| Some((self.account_choice(&label)?, label)))
             .ok_or(Error::new(
                 403,
-                "Grok sign-in needs a saved login's account route, a default account route or a fallback.",
+                "Grok sign-in needs a saved login's account route or a fallback.",
             ))
     }
 
@@ -511,7 +501,7 @@ impl Grok {
             .find(|l| crate::identity::same_secret(Some(&l.access_token), token))
         {
             let label = self
-                .account_label(&login.identity, true)
+                .account_label(&login.identity)
                 .ok_or(Error::config("Grok account has no proxy route."))?;
             return self.account_route(token, Some(login.identity), true, label, rest);
         }
@@ -523,7 +513,7 @@ impl Grok {
             }
             let identity = identity.model_identity();
             let label = self
-                .account_label(&identity, false)
+                .account_label(&identity)
                 .ok_or(Error::new(403, "No matching Grok account route."))?;
             return self.account_route(token, Some(identity), false, label, rest);
         }
@@ -562,7 +552,7 @@ impl Grok {
                 });
             }
             let label = self
-                .account_label(&identity, false)
+                .account_label(&identity)
                 .ok_or(Error::config("Grok account has no proxy route."))?;
             return self.account_route(token, Some(identity), false, label, rest);
         }
@@ -691,7 +681,7 @@ impl Grok {
         let (logins, unavailable) = self.logins();
         let mut found: Vec<_> = logins
             .iter()
-            .filter_map(|login| self.account_label(&login.identity, true))
+            .filter_map(|login| self.account_label(&login.identity))
             .map(Activation::Active)
             .collect();
         if unavailable {
@@ -710,7 +700,7 @@ impl Grok {
             let Some(account) = login.identity.account() else {
                 continue;
             };
-            if let Some(label) = self.account_label(&login.identity, true) {
+            if let Some(label) = self.account_label(&login.identity) {
                 labels.insert(("Grok".into(), account.into()), label);
             }
         }
@@ -912,7 +902,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sign_in_takes_the_saved_logins_route_then_default_then_a_fallback() {
+    fn sign_in_takes_the_saved_logins_route_then_a_fallback() {
         let home = tempfile::tempdir().unwrap();
         let label = |extra: &str| {
             config(home.path(), extra)
@@ -921,9 +911,10 @@ pub(crate) mod tests {
                 .map(|(_, label)| label)
                 .map_err(|e| e.status)
         };
-        let routes = "  routing:\n    account:\n      a@example.com: none\n      default: none\n    account_fallback: none\n";
-        // Without a saved login: `default`, then the fallbacks.
-        assert_eq!(label(routes), Ok("default".into()));
+        let routes =
+            "  routing:\n    account:\n      a@example.com: none\n    account_fallback: none\n";
+        // Without a saved login: `account_fallback`, then `fallback`.
+        assert_eq!(label(routes), Ok("account_fallback".into()));
         assert_eq!(
             label("  routing:\n    account: {a@example.com: none}\n    fallback: none\n"),
             Ok("fallback".into())
@@ -989,7 +980,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn saved_logins_route_by_user_id_then_email_then_default() {
+    async fn saved_logins_route_by_user_id_then_email_then_fallback() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("auth.json"),
@@ -1000,15 +991,14 @@ pub(crate) mod tests {
         for (routes, label) in [
             (
                 format!(
-                    "    account:\n      {USER_ID}: none\n      alice@example.com: none\n      default: none\n"
+                    "    account:\n      {USER_ID}: none\n      alice@example.com: none\n    account_fallback: none\n"
                 ),
                 USER_ID,
             ),
             (
-                "    account:\n      alice@example.com: none\n      default: none\n".into(),
+                "    account:\n      alice@example.com: none\n    account_fallback: none\n".into(),
                 "alice@example.com",
             ),
-            ("    account:\n      default: none\n".into(), "default"),
             ("    account_fallback: none\n".into(), "account_fallback"),
             ("    fallback: none\n".into(), "fallback"),
         ] {
@@ -1021,10 +1011,10 @@ pub(crate) mod tests {
                 "https://cli-chat-proxy.grok.com/v1/responses"
             );
         }
-        let grok = grok("    account:\n      default: none\n");
+        let grok = grok("    account_fallback: none\n");
         // Another issuer's sign-in in the same file is a saved login too.
         let other = account(resolve(&grok, "other-issuer-token", "/v1/models").await);
-        assert_eq!(other.account_label.as_deref(), Some("default"));
+        assert_eq!(other.account_label.as_deref(), Some("account_fallback"));
         // A base URL without `/v1` reaches the same paths.
         let route = account(resolve(&grok, "saved-token", "/chat/completions").await);
         assert_eq!(

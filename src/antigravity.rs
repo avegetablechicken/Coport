@@ -1017,16 +1017,10 @@ impl Antigravity {
         self.mapped_key(identity)
             .and_then(|key| self.routing.account.get(&key))
     }
-    /// A saved login takes its email's route, then `default`; any account then
-    /// takes `account_fallback`, then `fallback`.
-    fn account_choice(
-        &self,
-        identity: Option<&AntigravityIdentity>,
-        saved: bool,
-    ) -> Option<&Choice> {
+    /// An account takes its email's route, else `account_fallback`, then `fallback`.
+    fn account_choice(&self, identity: Option<&AntigravityIdentity>) -> Option<&Choice> {
         identity
             .and_then(|i| self.mapped_choice(i))
-            .or_else(|| saved.then(|| self.routing.account.get("default")).flatten())
             .or(self.routing.account_default())
     }
 
@@ -1044,28 +1038,16 @@ impl Antigravity {
         })
     }
 
-    /// The saved login's route label: its email's route, else `default`.
+    /// The saved login's route label: its email's route.
     pub(crate) fn login_label(&self, identity: Option<&AntigravityIdentity>) -> Option<String> {
-        identity.and_then(|i| self.mapped_key(i)).or_else(|| {
-            self.routing
-                .account
-                .contains_key("default")
-                .then(|| "default".to_owned())
-        })
+        identity.and_then(|i| self.mapped_key(i))
     }
-    /// The route name records give a login's requests: the saved login's
-    /// label, or the routing key naming another account, else the fallback.
-    pub(crate) fn account_label(
-        &self,
-        saved: bool,
-        identity: Option<&AntigravityIdentity>,
-    ) -> Option<String> {
-        if saved {
-            self.login_label(identity)
-        } else {
-            identity.and_then(|i| self.mapped_key(i))
-        }
-        .or_else(|| crate::identity::routing_account_label(&self.routing, "", &[], ""))
+    /// The route name records give a login's requests: the routing key naming
+    /// its account, else the fallback.
+    pub(crate) fn account_label(&self, identity: Option<&AntigravityIdentity>) -> Option<String> {
+        identity
+            .and_then(|i| self.mapped_key(i))
+            .or_else(|| crate::identity::routing_account_label(&self.routing, "", &[]))
     }
 
     /// The routing key naming this account, regardless of case.
@@ -1110,7 +1092,7 @@ impl Antigravity {
                     || identity
                         .as_ref()
                         .is_some_and(|i| self.mapped_choice(i).is_some()),
-                account_label: self.account_label(matched_login, identity.as_ref()),
+                account_label: self.account_label(identity.as_ref()),
                 identity,
                 matched_login,
                 provider: Some(label.into()),
@@ -1137,10 +1119,9 @@ impl Antigravity {
                 Some(probe) => route(probe, None, true, true, "antigravity-profile")?,
                 None => {
                     let proxy = self
-                        .account_choice(identity.as_ref(), true)
+                        .account_choice(identity.as_ref())
                         .ok_or(Error::config("Antigravity account has no proxy route."))?;
-                    // As for Claude's saved logins, the source label.
-                    route(proxy, identity, true, false, "default")?
+                    route(proxy, identity, true, false, "antigravity-account")?
                 }
             };
             matched.ext = login.refresh_token;
@@ -1164,7 +1145,7 @@ impl Antigravity {
             .or_else(|| learned.access_identity(token))
         {
             let proxy = self
-                .account_choice(Some(&identity), false)
+                .account_choice(Some(&identity))
                 .ok_or(Error::config("Antigravity account has no proxy route."))?;
             return route(proxy, Some(identity), false, false, "antigravity-account");
         }
@@ -1209,7 +1190,7 @@ impl Antigravity {
                 }
             }
             let proxy = self
-                .account_choice(identity.as_ref(), true)
+                .account_choice(identity.as_ref())
                 .ok_or(Error::config("Antigravity account has no proxy route."))?
                 .clone();
             return Ok(RefreshRoute {
@@ -1223,7 +1204,7 @@ impl Antigravity {
         if !self.account_auth_file_only {
             if let Some(identity) = learned.identity(refresh_token) {
                 let proxy = self
-                    .account_choice(Some(&identity), false)
+                    .account_choice(Some(&identity))
                     .ok_or(Error::config("Antigravity account has no proxy route."))?
                     .clone();
                 return Ok(RefreshRoute {
@@ -1263,7 +1244,7 @@ impl Antigravity {
         identity: AntigravityIdentity,
     ) -> Result<()> {
         route.proxy = self
-            .account_choice(Some(&identity), true)
+            .account_choice(Some(&identity))
             .ok_or(Error::config("Antigravity account has no proxy route."))?
             .clone();
         route.identity = Some(identity);
@@ -1273,10 +1254,10 @@ impl Antigravity {
 
     /// Routes the saved login's refresh when its access token, which has
     /// usually expired by then, cannot name its account: as without a probe,
-    /// `default`, then `account_fallback`/`fallback`; else the probe route
-    /// already chosen. The response's ID token then names the account.
+    /// `account_fallback`/`fallback`; else the probe route already chosen.
+    /// The response's ID token then names the account.
     pub(crate) fn apply_unnamed_refresh(&self, route: &mut RefreshRoute) {
-        if let Some(choice) = self.account_choice(None, true) {
+        if let Some(choice) = self.account_choice(None) {
             route.proxy = choice.clone();
         }
         route.probe_token = None;
@@ -1289,12 +1270,12 @@ impl Antigravity {
         identity: AntigravityIdentity,
     ) -> Result<()> {
         route.proxy = self
-            .account_choice(Some(&identity), route.matched_login)
+            .account_choice(Some(&identity))
             .ok_or(Error::config("Antigravity account has no proxy route."))?
             .clone();
         route.configured |= self.mapped_choice(&identity).is_some();
         route.provider = Some("antigravity-account".into());
-        route.account_label = self.account_label(route.matched_login, Some(&identity));
+        route.account_label = self.account_label(Some(&identity));
         route.identity = Some(identity);
         route.needs_profile = false;
         Ok(())
@@ -1995,12 +1976,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_saved_login_routes_by_email_then_default_and_others_need_a_lookup() {
+    async fn the_saved_login_routes_by_email_then_fallback_and_others_need_a_lookup() {
         let _login = TEST_LOGIN.lock().await;
         set_test_login(TEST_SAVED_TOKEN, "saved-refresh");
         let learned = RefreshRoutes::default();
         let file_only = config(
-            "antigravity:\n  routing:\n    account:\n      default: us\n      bob@example.com: jp\n",
+            "antigravity:\n  routing:\n    account:\n      bob@example.com: jp\n    account_fallback: us\n",
         );
         let route = file_only
             .antigravity
@@ -2030,7 +2011,7 @@ mod tests {
 
         // With a probe route, the unnamed saved login is looked up first.
         let probed = config(
-            "antigravity:\n  account_auth_file_only: false\n  routing:\n    account:\n      default: us\n      bob@example.com: jp\n    account_probe: us\n",
+            "antigravity:\n  account_auth_file_only: false\n  routing:\n    account:\n      bob@example.com: jp\n    account_probe: us\n",
         );
         let mut route = probed
             .antigravity
@@ -2163,7 +2144,7 @@ mod tests {
         set_test_login("current-access", "saved-refresh");
         let learned = RefreshRoutes::default();
         let renewed = RenewedTokens::default();
-        let settings = config("antigravity:\n  routing:\n    account:\n      default: us\n");
+        let settings = config("antigravity:\n  routing:\n    account_fallback: us\n");
         let resolve = |token: &'static str| {
             let (settings, learned, renewed) = (&settings, &learned, &renewed);
             async move {

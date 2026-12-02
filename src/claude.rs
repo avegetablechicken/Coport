@@ -275,7 +275,7 @@ pub fn token_refresh(target: &str) -> bool {
 }
 
 impl Claude {
-    pub(crate) fn account_sources(&self) -> Vec<(String, AccountSource)> {
+    pub(crate) fn account_sources(&self) -> Vec<AccountSource> {
         crate::config::account_sources(self.auth_env.as_deref(), &self.config_dirs, &self.routing)
     }
 
@@ -363,9 +363,9 @@ impl Claude {
     pub async fn check_credentials(&self) -> Result<()> {
         let mut keys = HashSet::new();
         if self.account_auth_file_only {
-            for (label, account) in &self.account_sources() {
+            for account in &self.account_sources() {
                 let identity = account.claude_identity();
-                match self.account_choice(identity.as_ref(), Some(label)) {
+                match self.account_choice(identity.as_ref()) {
                     Ok(_) => {}
                     // As during request routing, a saved credential without a
                     // local route match can use the explicit profile lookup.
@@ -424,14 +424,14 @@ impl Claude {
         // As for a looked-up access token (see `apply_profile`).
         if !self.account_auth_file_only {
             if let Some(identity) = learned {
-                let proxy = self.account_choice(Some(identity), None)?;
+                let proxy = self.account_choice(Some(identity))?;
                 let configured = self.mapped_choice(identity).is_some();
                 return Ok((proxy, Some(identity.account_id.clone()), configured));
             }
         }
         let mut matches = Vec::new();
         let mut unavailable = false;
-        for (label, account) in self.account_sources() {
+        for account in self.account_sources() {
             let Some(value) = account.claude_credentials().await else {
                 continue;
             };
@@ -442,7 +442,7 @@ impl Claude {
                         token,
                     ) =>
                 {
-                    matches.push((label, account.claude_identity(), value));
+                    matches.push((account.claude_identity(), value));
                 }
                 Ok(_) => {}
                 Err(_) => unavailable = true,
@@ -454,8 +454,8 @@ impl Claude {
                 "Claude refresh credential matches multiple routes.",
             ));
         }
-        if let Some((label, mut identity, saved)) = matches.pop() {
-            let proxy = match self.account_choice(identity.as_ref(), Some(&label)) {
+        if let Some((mut identity, saved)) = matches.pop() {
+            let proxy = match self.account_choice(identity.as_ref()) {
                 Ok(choice) => choice,
                 Err(error) => {
                     // Older releases saved the rotated pair without its refresh route.
@@ -472,7 +472,7 @@ impl Claude {
                     ) {
                         (false, None, Some(access), Some(probe)) => {
                             let named = lookup(access.into(), probe.clone()).await?;
-                            let choice = self.account_choice(Some(&named), None)?;
+                            let choice = self.account_choice(Some(&named))?;
                             identity = Some(named);
                             choice
                         }
@@ -541,10 +541,10 @@ impl Claude {
         let account_sources = self.account_sources();
         if bearer {
             let mut sources = Vec::new();
-            for (label, account) in &account_sources {
+            for account in &account_sources {
                 match account.claude_token().await {
                     Ok(value) if crate::identity::same_secret(Some(&value), token) => {
-                        sources.push((label, account))
+                        sources.push(account)
                     }
                     Ok(_) => {}
                     Err(_) => unavailable = true,
@@ -556,13 +556,13 @@ impl Claude {
                     "Claude credential matches multiple routes.",
                 ));
             }
-            if let Some((label, account)) = sources.pop() {
+            if let Some(account) = sources.pop() {
                 matched_account = true;
                 identity = account
                     .claude_identity()
                     .or_else(|| learned.and_then(|routes| routes.access_identity(token)));
-                match self.account_choice(identity.as_ref(), Some(label)) {
-                    Ok(proxy) => matches.push((label, proxy)),
+                match self.account_choice(identity.as_ref()) {
+                    Ok(proxy) => matches.push(proxy),
                     // Missing or stale local metadata can be resolved using the
                     // saved token and an explicitly configured probe route.
                     Err(_) if self.routing.account_probe.is_some() => {
@@ -629,12 +629,12 @@ impl Claude {
         // routes directly to that account, without a profile lookup.
         if bearer && !matched_account {
             if let Some(identity) = learned.and_then(|routes| routes.access_identity(token)) {
-                let proxy = self.account_choice(Some(&identity), None)?;
+                let proxy = self.account_choice(Some(&identity))?;
                 let configured = self.mapped_choice(&identity).is_some();
                 return Ok(ClaudeRoute::Account(AccountRoute {
                     token: token.into(),
                     proxy,
-                    account_label: self.account_label(Some(&identity), "claude-account"),
+                    account_label: self.account_label(Some(&identity)),
                     identity: Some(identity),
                     matched_login: false,
                     provider: Some("claude-account".into()),
@@ -647,8 +647,8 @@ impl Claude {
         let needs_profile = local_needs_profile || (bearer && !matched_account);
         // A saved login is configured; a profile lookup decides for an
         // unknown token (see `apply_profile`); fallbacks are not.
-        let (label, proxy, configured) = if let Some((label, proxy)) = matches.pop() {
-            (label.clone(), proxy.clone(), true)
+        let (provider, proxy, configured) = if let Some(proxy) = matches.pop() {
+            ("claude-account".into(), proxy, true)
         } else if needs_profile {
             let proxy = self.routing.account_probe.as_ref()
                 .or(self.routing.account_default())
@@ -679,10 +679,10 @@ impl Claude {
         Ok(ClaudeRoute::Account(AccountRoute {
             token: token.into(),
             proxy,
-            account_label: self.account_label(identity.as_ref(), &label),
+            account_label: self.account_label(identity.as_ref()),
             identity,
             matched_login: matched_account,
-            provider: Some(label),
+            provider: Some(provider),
             configured,
             needs_profile,
             ext: self.base_url.clone(),
@@ -756,14 +756,9 @@ impl Claude {
                 .find_map(|u| self.routing.account.get(u))
         })
     }
-    fn account_choice(
-        &self,
-        identity: Option<&ClaudeIdentity>,
-        label: Option<&str>,
-    ) -> Result<Choice> {
+    fn account_choice(&self, identity: Option<&ClaudeIdentity>) -> Result<Choice> {
         identity
             .and_then(|i| self.mapped_choice(i))
-            .or_else(|| label.and_then(|s| self.routing.account.get(s)))
             .or(self.routing.account_default())
             .cloned()
             .ok_or(Error::config("Claude account has no proxy route."))
@@ -773,7 +768,7 @@ impl Claude {
         route: &mut AccountRoute,
         identity: ClaudeIdentity,
     ) -> Result<()> {
-        route.proxy = self.account_choice(Some(&identity), None)?;
+        route.proxy = self.account_choice(Some(&identity))?;
         // A saved login stays configured; another token only if its
         // identity is mapped, not carried by account_fallback.
         route.configured |= self.routing.account.contains_key(&identity.account_id)
@@ -782,21 +777,19 @@ impl Claude {
                 .iter()
                 .any(|u| self.routing.account.contains_key(u));
         route.provider = Some("claude-account".into());
-        route.account_label = self.account_label(Some(&identity), "claude-account");
+        route.account_label = self.account_label(Some(&identity));
         route.identity = Some(identity);
         route.needs_profile = false;
         route.matched_login = true;
         Ok(())
     }
-    /// The route name records give a login's requests, by its account, or
-    /// else by the source or fallback name `label` that carried it.
-    fn account_label(&self, identity: Option<&ClaudeIdentity>, label: &str) -> Option<String> {
+    /// The route name records give a login's requests, by its account or fallback.
+    fn account_label(&self, identity: Option<&ClaudeIdentity>) -> Option<String> {
         identity.and_then(|identity| {
             crate::identity::routing_account_label(
                 &self.routing,
                 &identity.account_id,
                 &identity.usernames,
-                label,
             )
         })
     }
@@ -1102,7 +1095,7 @@ mod tests {
                 format!("Bearer token-{label}").parse().unwrap(),
             );
             let route = c.resolve(&headers).await.unwrap().account();
-            assert_eq!(route.provider.as_deref(), Some("default"));
+            assert_eq!(route.provider.as_deref(), Some("claude-account"));
             assert_eq!(route.identity.unwrap().account_id, label);
         }
         c.config_dirs.pop();
@@ -1270,15 +1263,13 @@ claude:
         write("personal", "first-secret");
         let mut c = config("").claude;
         c.config_dirs = vec![temp.path().join("personal").to_string_lossy().into()];
-        c.routing
-            .account
-            .insert("default".into(), Choice::One("selected".into()));
+        c.routing.account_fallback = Some(Choice::One("selected".into()));
         let mut h = HeaderMap::new();
         h.insert("authorization", "Bearer first-secret".parse().unwrap());
         let r = c.resolve(&h).await.unwrap().account();
         assert!(r.matched_login);
         assert_eq!(r.proxy.label(), "selected");
-        assert_eq!(r.provider.as_deref(), Some("default"));
+        assert_eq!(r.provider.as_deref(), Some("claude-account"));
         write("personal", "second-secret");
         assert_eq!(c.resolve(&h).await.err().unwrap().status, 401);
         h.insert("authorization", "Bearer second-secret".parse().unwrap());
@@ -1306,9 +1297,7 @@ claude:
         std::fs::write(dir.join(".credentials.json"), login("file-secret")).unwrap();
         let mut c = config("").claude;
         c.config_dirs = vec![dir.to_string_lossy().into()];
-        c.routing
-            .account
-            .insert("default".into(), Choice::One("selected".into()));
+        c.routing.account_fallback = Some(Choice::One("selected".into()));
         let services = keychain_services(&dir);
         // A non-default directory has only the digest-suffixed entry.
         assert_eq!(services.len(), 1);

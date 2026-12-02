@@ -10,10 +10,11 @@ impl SavedLogin for Codex {
     type Client = ();
 
     fn sources(config: &Config) -> Vec<Option<AccountSource>> {
-        let sources = config.codex.account_sources();
-        sources
+        config
+            .codex
+            .account_sources()
             .into_iter()
-            .map(|(_, source)| Some(source))
+            .map(Some)
             .collect()
     }
     async fn load(source: Option<&AccountSource>, _: bool) -> Result<(Store, Value)> {

@@ -44,7 +44,7 @@ impl Server {
         // Without a fallback, an unnamed login's route waits on discovery.
         let discovers = routing.account_default().is_none() && routing.account_probe.is_some();
         let mut logins = Vec::new();
-        for (source, account) in claude.account_sources() {
+        for account in claude.account_sources() {
             let Ok(token) = account.claude_token_with_shell(false).await else {
                 // A login-shell variable is not read for display; it may exist.
                 if matches!(account, crate::config::AccountSource::Env(_)) {
@@ -57,18 +57,9 @@ impl Server {
                     routing,
                     &identity.account_id,
                     &identity.usernames,
-                    &source,
                 )
             };
-            // Local OAuth identity takes precedence over a configured source label.
-            let local = match account.claude_identity() {
-                Some(identity) => label(&identity),
-                None => routing
-                    .account
-                    .contains_key(&source)
-                    .then(|| source.clone()),
-            };
-            if let Some(route) = local {
+            if let Some(route) = account.claude_identity().as_ref().and_then(label) {
                 logins.push(Login::Active(route));
                 continue;
             }
@@ -149,7 +140,6 @@ impl Adapter for Claude {
                         &server.config.claude.routing,
                         &identity.account_id,
                         &identity.usernames,
-                        "",
                     )
                 }),
             account_id,

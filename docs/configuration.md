@@ -82,9 +82,8 @@ credential discovery; HTTP requests do not identify the client's configuration
 directory, and matching still uses the supplied token.
 
 With account routing enabled, each listed directory supplies the login its CLI
-saved there, under the source label `default`. Account ID/email matching retains
-its existing priority; use those identities to distinguish accounts from
-different directories, or `default`/`account_fallback` for a shared route:
+saved there. Account ID/email matching distinguishes accounts from different
+directories, or use `account_fallback` for a shared route:
 
 ```yaml
 codex:
@@ -135,7 +134,7 @@ Only configure `routing.api_key` when needed.
 ## Service-specific matching
 
 Codex account routing tries account ID, then email/preferred username/name from
-the login tokens, then the matched source label, then `codex.routing.account_fallback`, then `codex.routing.fallback`.
+the login tokens, then `codex.routing.account_fallback`, then `codex.routing.fallback`.
 A supplied `ChatGPT-Account-Id` must match the token's actual account ID.
 Access-token profile metadata takes precedence over top-level claims and ID-token
 metadata. These are routing hints; upstream authentication still validates tokens.
@@ -151,8 +150,8 @@ and Claude (Antigravity and Grok are described in their own sections):
 For Claude's standard `~/.claude/.credentials.json`, account metadata comes from
 `~/.claude.json` → `oauthAccount`. Custom credential directories use their own
 `.claude.json`; they do not inherit another login's home metadata. UUID, email,
-display name, and full name are matched in that order, followed by the source
-label (`default`), `claude.routing.account_fallback`, then `claude.routing.fallback`.
+display name, and full name are matched in that order, followed by
+`claude.routing.account_fallback`, then `claude.routing.fallback`.
 Metadata refreshes per request. Missing/malformed metadata leaves explicit source
 label and fallback routing available. An environment-backed account source has
 no associated metadata file and uses its configured label/fallback. If a saved
@@ -358,9 +357,9 @@ reuses the last read for up to 30 seconds; any other token reads the item
 again. Until the item is next written through `/usr/bin/security`, one Keychain
 prompt may appear.
 
-The saved login takes the route of its email, then `default`, then
-`account_fallback`, then `fallback`. Antigravity's own login records no email,
-so only `default` and the fallbacks apply to it unless the login includes
+The saved login takes the route of its email, then `account_fallback`, then
+`fallback`. Antigravity's own login records no email, so only the fallbacks
+apply to it unless the login includes
 `id_token_email`, its first token refresh through Coport
 names it (see [Connect Antigravity](clients.md#connect-antigravity)), or an
 explicit `account_probe` names it: with `account_probe`, a saved login without
@@ -407,8 +406,7 @@ token's in `antigravity-refresh-routes.json`; any
 other token is named by `GET https://www.googleapis.com/oauth2/v2/userinfo`
 through `account_probe` (omitted: `account_fallback`, then `fallback`); only the
 Bearer token is sent, never the request or its headers. The returned email then
-selects its route, else `account_fallback`, then `fallback`; `default` stays the
-saved login's. Lookups follow the rules of the Claude profile lookup above:
+selects its route, else `account_fallback`, then `fallback`. Lookups follow the rules of the Claude profile lookup above:
 successful identities are cached per access token in memory (up to 128, least
 recently used evicted, shared by the desktop app across configuration reloads),
 failures are not cached and never forward the request, redirects
@@ -431,7 +429,6 @@ grok:
   routing:
     account:
       "you@example.com": us # A saved login's email or user ID.
-      # default: us # Any other saved login.
     # account_fallback: us
     # fallback: us
     # api_key:
@@ -446,7 +443,7 @@ Coport reads the file in each listed home for each request; `homes` follows
 Codex's `homes`. When omitted, Grok Build uses `$GROK_HOME` or `~/.grok`.
 An explicit `grok.auth_file` selects one file in place of `homes`. A saved access
 token selects its login by `user_id/team_id`, user ID, case-insensitive email, then
-`default`, then `account_fallback`, then `fallback`. Grok Build renews the token
+`account_fallback`, then `fallback`. Grok Build renews the token
 itself and rewrites the file, so the renewed token matches on its next request.
 No account lookup is ever made: the file names the account.
 
@@ -455,7 +452,7 @@ are JWTs) is rejected on every Grok endpoint, billing, settings and renewal
 included; renewals relayed through Coport are still learned, for when the
 policy is turned off. With `false`, its own claims (`sub` and `email`, unverified, as
 Codex's `false` mode reads ChatGPT tokens) select its route, else
-`account_fallback`, then `fallback`; `default` stays the saved logins'. Login
+`account_fallback`, then `fallback`. Login
 requests go to `base_url.account`, Grok Build's session API, or to an xAI API
 host their request names; never elsewhere.
 

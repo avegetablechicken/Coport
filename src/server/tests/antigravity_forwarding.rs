@@ -40,7 +40,7 @@ async fn antigravity_saved_login_streams_through_its_route_and_records_gemini_us
     let mut fixture = fixture("http", "gemini_sse").await;
     let endpoint = format!("http://127.0.0.1:{}", fixture.addr.port());
     let running = running(&format!(
-        "proxies:\n  selected: {endpoint}\nantigravity:\n  routing:\n    account:\n      default: selected\n"
+        "proxies:\n  selected: {endpoint}\nantigravity:\n  routing:\n    account_fallback: selected\n"
     ))
     .await;
     trust(&running, &fixture, &endpoint);
@@ -67,7 +67,7 @@ async fn antigravity_saved_login_streams_through_its_route_and_records_gemini_us
     assert!(forwarded.ends_with("\"PRIVATE PROMPT\"}}"));
     let call = first_record(&running, "model_call_finished").await;
     assert_eq!(call["service"], "antigravity");
-    assert_eq!(call["account_label"], "default");
+    assert_eq!(call["account_label"], "account_fallback");
     assert_eq!(call["credential_match"], "configured");
     assert_eq!(call["proxy"], "selected");
     assert_eq!(call["model"], "gemini-test");
@@ -126,7 +126,7 @@ async fn antigravity_login_endpoints_take_the_saved_logins_route() {
     let mut fixture = fixture("http", "gemini_sse").await;
     let endpoint = format!("http://127.0.0.1:{}", fixture.addr.port());
     let running = running(&format!(
-        "connect_credential_routing: true\nproxies:\n  selected: {endpoint}\nantigravity:\n  routing:\n    account:\n      default: selected\n"
+        "connect_credential_routing: true\nproxies:\n  selected: {endpoint}\nantigravity:\n  routing:\n    account_fallback: selected\n"
     ))
     .await;
     trust(&running, &fixture, &endpoint);
@@ -950,7 +950,7 @@ async fn an_access_token_a_relayed_refresh_issued_for_the_saved_login_is_that_lo
     let token_endpoint = format!("http://127.0.0.1:{}", token.addr.port());
     let payload_endpoint = format!("http://127.0.0.1:{}", payload.addr.port());
     let running = running(&format!(
-        "proxies:\n  login: {token_endpoint}\n  account: {payload_endpoint}\nantigravity:\n  routing:\n    account:\n      default: login\n      remote@example.invalid: account\n"
+        "proxies:\n  login: {token_endpoint}\n  account: {payload_endpoint}\nantigravity:\n  routing:\n    account:\n      remote@example.invalid: account\n    account_fallback: login\n"
     ))
     .await;
     trust(&running, &token, &token_endpoint);
@@ -1006,7 +1006,7 @@ async fn antigravity_token_refresh_routes_like_codex_and_learns_its_id_token_acc
     let file = state.path().join(crate::refresh_routes::ANTIGRAVITY_FILE);
     let config = |file_only: bool| {
         format!(
-            "proxies:\n  login: {token_endpoint}\n  account: {payload_endpoint}\nantigravity:\n  account_auth_file_only: {file_only}\n  routing:\n    account:\n      default: login\n      remote@example.invalid: account\n"
+            "proxies:\n  login: {token_endpoint}\n  account: {payload_endpoint}\nantigravity:\n  account_auth_file_only: {file_only}\n  routing:\n    account:\n      remote@example.invalid: account\n    account_fallback: login\n"
         )
     };
     let start = |file_only: bool| {
@@ -1048,7 +1048,7 @@ async fn antigravity_token_refresh_routes_like_codex_and_learns_its_id_token_acc
     assert!(forwarded.ends_with("refresh_token=saved-refresh"));
     let refresh = first_record(&running, "request_finished").await;
     assert_eq!(refresh["service"], "antigravity");
-    assert_eq!(refresh["account_label"], "default");
+    assert_eq!(refresh["account_label"], "account_fallback");
     assert_eq!(refresh["credential_match"], "configured");
 
     // Its ID token named the account: requests now take its route, with no lookup.
@@ -1171,15 +1171,15 @@ async fn an_unnamed_saved_login_with_an_expired_token_still_renews_through_the_p
     for default in [true, false] {
         let state = tempfile::tempdir().unwrap();
         let file = state.path().join(crate::refresh_routes::ANTIGRAVITY_FILE);
-        // `default` takes it as it would without a probe; else the probe.
+        // `account_fallback` takes it as it would without a probe; else the probe.
         let routes = if default {
-            "      default: login\n      remote@example.invalid: none\n"
+            "    account:\n      remote@example.invalid: none\n    account_fallback: login\n"
         } else {
-            "      remote@example.invalid: none\n"
+            "    account:\n      remote@example.invalid: none\n"
         };
         let running = running_with_server(
             &format!(
-                "proxies:\n  lookup: {lookup_endpoint}\n  login: {token_endpoint}\nantigravity:\n  routing:\n    account:\n{routes}    account_probe: lookup\n"
+                "proxies:\n  lookup: {lookup_endpoint}\n  login: {token_endpoint}\nantigravity:\n  routing:\n{routes}    account_probe: lookup\n"
             ),
             |_| {},
             |server| {
@@ -1294,7 +1294,7 @@ async fn antigravity_auto_setup(enabled: bool, mode: &'static str) -> (Running, 
     let fixture = fixture("http", mode).await;
     let endpoint = format!("http://127.0.0.1:{}", fixture.addr.port());
     let running = running(&format!(
-        "auto_refresh_access_token: {enabled}\nproxies:\n  selected: {endpoint}\nantigravity:\n  routing:\n    account:\n      default: selected\n"
+        "auto_refresh_access_token: {enabled}\nproxies:\n  selected: {endpoint}\nantigravity:\n  routing:\n    account_fallback: selected\n"
     ))
     .await;
     trust(&running, &fixture, &endpoint);

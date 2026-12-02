@@ -154,10 +154,7 @@ mod tests {
                 .label(),
             "none"
         );
-        assert_eq!(
-            config.account_choice(&identity, None).unwrap().label(),
-            "none"
-        );
+        assert_eq!(config.account_choice(&identity).unwrap().label(), "none");
         let mut headers = hyper::HeaderMap::new();
         headers.insert("authorization", "Bearer access".parse().unwrap());
         let route = config.claude.resolve(&headers).await.unwrap().account();
@@ -219,10 +216,7 @@ mod tests {
         assert_eq!(route.proxy.label(), "mapped");
         config.codex.routing.account.clear();
         config.claude.routing.account.clear();
-        assert_eq!(
-            config.account_choice(&identity, None).unwrap().label(),
-            "account"
-        );
+        assert_eq!(config.account_choice(&identity).unwrap().label(), "account");
         config
             .claude
             .apply_profile(&mut route, claude_identity.clone())

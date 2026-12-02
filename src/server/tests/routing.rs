@@ -254,7 +254,7 @@ async fn claude_shared_url_selector_keeps_oauth_on_the_account_route() {
     let account_endpoint = format!("http://{}", account.addr);
     let key_endpoint = format!("http://{}", keys.addr);
     let running = running(&format!(
-        "proxies:\n  account: {account_endpoint}\n  keys: {key_endpoint}\nclaude:\n  config_dirs: [{}]\n  base_url: https://upstream.invalid\n  routing:\n    account: {{default: account}}\n    fallback: keys\n    api_key: {{upstream.invalid: keys}}",
+        "proxies:\n  account: {account_endpoint}\n  keys: {key_endpoint}\nclaude:\n  config_dirs: [{}]\n  base_url: https://upstream.invalid\n  routing:\n    account_fallback: account\n    fallback: keys\n    api_key: {{upstream.invalid: keys}}",
         serde_json::to_string(home.path()).unwrap()
     )).await;
     trust(&running, &account, &account_endpoint);

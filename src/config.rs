@@ -377,26 +377,21 @@ pub(crate) fn validate_directories(directories: &[String]) -> Result<()> {
 /// Account sources with their routing label. A token environment variable is
 /// the only source when configured; otherwise, with account routing enabled,
 /// each configured directory supplies the login its CLI saved there. All use
-/// the label `default`, so account ID/email distinguishes the directories.
+/// Configured account credential sources, distinguished by account ID/email.
 pub(crate) fn account_sources(
     auth_env: Option<&str>,
     directories: &[String],
     routing: &Routing,
-) -> Vec<(String, AccountSource)> {
+) -> Vec<AccountSource> {
     if let Some(name) = auth_env {
-        return vec![("default".into(), AccountSource::Env(name.into()))];
+        return vec![AccountSource::Env(name.into())];
     }
     if routing.account.is_empty() && routing.account_default().is_none() {
         return Vec::new();
     }
     directories
         .iter()
-        .map(|directory| {
-            (
-                "default".into(),
-                AccountSource::Directory(expand(directory)),
-            )
-        })
+        .map(|directory| AccountSource::Directory(expand(directory)))
         .collect()
 }
 
@@ -751,17 +746,11 @@ mod tests {
                 }
             };
             let routed = format!(
-                "{base}  {field}: [~/work, ~/other]\n  routing:\n    account: {{default: none}}\n"
+                "{base}  {field}: [~/work, ~/other]\n  routing:\n    account: {{'user@example.invalid': none}}\n"
             );
             let directories = [
-                (
-                    "default".to_string(),
-                    AccountSource::Directory(expand("~/work")),
-                ),
-                (
-                    "default".to_string(),
-                    AccountSource::Directory(expand("~/other")),
-                ),
+                AccountSource::Directory(expand("~/work")),
+                AccountSource::Directory(expand("~/other")),
             ];
             assert_eq!(sources(&routed), directories);
             // The CLIs save logins under fixed names, so auth_file selects nothing.
@@ -778,7 +767,7 @@ mod tests {
             assert!(sources(&format!("{base}  {field}: [~/work]\n")).is_empty());
             assert_eq!(
                 sources(&routed.replace("  routing:", "  auth_env: TOKEN\n  routing:")),
-                [("default".to_string(), AccountSource::Env("TOKEN".into()))]
+                [AccountSource::Env("TOKEN".into())]
             );
             for invalid in [
                 format!("{base}  {field}: [relative/path]\n"),

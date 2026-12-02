@@ -262,7 +262,6 @@ impl Server {
                 &self.config.claude.routing,
                 &identity.account_id,
                 &identity.usernames,
-                "",
             ) {
                 labels
                     .entry(("Claude".into(), identity.account_id))
@@ -282,7 +281,7 @@ impl Server {
         let Some(proxy) = self.config.claude.routing.account_probe.as_ref() else {
             return labels;
         };
-        for (source, account) in self.config.claude.account_sources() {
+        for account in self.config.claude.account_sources() {
             if account.claude_identity().is_some_and(|identity| {
                 labels.contains_key(&("Claude".into(), identity.account_id))
             }) {
@@ -302,7 +301,6 @@ impl Server {
                 &self.config.claude.routing,
                 &identity.account_id,
                 &identity.usernames,
-                &source,
             ) {
                 labels.insert(("Claude".into(), identity.account_id), label);
             }
@@ -323,13 +321,13 @@ impl Server {
                 .clone(),
             );
         }
-        for (label, source) in &self.config.codex.account_sources() {
+        for source in &self.config.codex.account_sources() {
             match self
                 .config
                 .codex
                 .account_identity(source)
                 .await
-                .and_then(|i| self.config.account_choice(&i, Some(label)).map(|p| (i, p)))
+                .and_then(|i| self.config.account_choice(&i).map(|p| (i, p)))
             {
                 Ok((i, p)) => self.logger.write(
                     "current_route",

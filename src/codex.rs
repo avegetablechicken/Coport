@@ -97,7 +97,7 @@ pub(crate) fn default_codex_homes() -> Vec<String> {
 }
 
 impl Codex {
-    pub(crate) fn account_sources(&self) -> Vec<(String, AccountSource)> {
+    pub(crate) fn account_sources(&self) -> Vec<AccountSource> {
         account_sources(self.auth_env.as_deref(), &self.homes, &self.routing)
     }
 }

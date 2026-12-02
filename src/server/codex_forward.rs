@@ -65,7 +65,6 @@ impl Adapter for Codex {
                     &server.config.codex.routing,
                     &i.account_id,
                     &i.usernames,
-                    "",
                 )
             }),
             configured,

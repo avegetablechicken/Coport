@@ -123,10 +123,10 @@ impl Config {
         let mut unavailable = false;
         let mut identities = Vec::new();
         let account_sources = self.codex.account_sources();
-        for (label, source) in &account_sources {
+        for source in &account_sources {
             match self.codex.account_identity(source).await {
                 Ok(i) if crate::identity::same_secret(Some(&i.token), token) => {
-                    identities.push((i, Some(label.as_str())))
+                    identities.push((i, true))
                 }
                 Ok(_) => {}
                 Err(_) => unavailable = true,
@@ -138,7 +138,7 @@ impl Config {
                 || self.codex.routing.account_default().is_some())
         {
             if let Some(i) = Identity::from_token(token) {
-                identities.push((i, None));
+                identities.push((i, false));
             }
         }
         // A provider's credentials come from each home; one matching key
@@ -171,22 +171,21 @@ impl Config {
         if identities.len() + usize::from(found.named.is_some()) > 1 {
             return Err(Error::new(409, AMBIGUOUS));
         }
-        if let Some((i, source)) = identities.pop() {
-            let proxy = self.account_choice(&i, source)?;
+        if let Some((i, saved)) = identities.pop() {
+            let proxy = self.account_choice(&i)?;
             // A saved login, or an identity the routing maps; otherwise
             // account_fallback carries it.
-            let configured = source.is_some() || self.account_mapped(&i);
+            let configured = saved || self.account_mapped(&i);
             let account_label = crate::identity::routing_account_label(
                 &self.codex.routing,
                 &i.account_id,
                 &i.usernames,
-                source.unwrap_or(""),
             );
             return Ok(Route::Account(AccountRoute {
                 token: i.token.clone(),
                 proxy,
                 identity: Some(i),
-                matched_login: source.is_some(),
+                matched_login: saved,
                 provider: None,
                 account_label,
                 configured,
@@ -259,12 +258,12 @@ impl Config {
         let mut unavailable = false;
         let mut saved = Vec::new();
         let sources = self.codex.account_sources();
-        for (label, source) in &sources {
+        for source in &sources {
             match self.codex.account_identity(source).await {
                 Ok(i)
                     if crate::identity::same_secret(i.refresh_token.as_deref(), refresh_token) =>
                 {
-                    saved.push((label, i))
+                    saved.push(i)
                 }
                 Ok(_) => {}
                 Err(_) => unavailable = true,
@@ -275,13 +274,13 @@ impl Config {
         if saved.len() > 1 {
             return Err(Error::new(409, AMBIGUOUS));
         }
-        if let Some((label, i)) = saved.pop() {
-            let proxy = self.account_choice(&i, Some(label))?;
+        if let Some(i) = saved.pop() {
+            let proxy = self.account_choice(&i)?;
             return Ok((proxy, Some(i), true));
         }
         if !self.codex.account_auth_file_only {
             if let Some(identity) = learned {
-                let proxy = self.account_choice(identity, None)?;
+                let proxy = self.account_choice(identity)?;
                 return Ok((proxy, Some(identity.clone()), self.account_mapped(identity)));
             }
             if let Some(proxy) = self.codex.routing.account_default() {

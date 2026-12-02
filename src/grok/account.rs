@@ -170,7 +170,6 @@ impl Grok {
         } else {
             learned.access_identity(token)
         };
-        let saved = known.is_none();
         let (identity, unreadable) = match known {
             Some(account) => (Some(account), false),
             None => Self::saved(files, token, refresh).await,
@@ -190,12 +189,6 @@ impl Grok {
             std::iter::once(&account.id)
                 .chain(&account.aliases)
                 .find_map(|key| self.account_selector(key))
-                .or_else(|| {
-                    self.routing
-                        .account
-                        .get_key_value("default")
-                        .filter(|_| saved)
-                })
         });
         if let Some((key, choice)) = mapped {
             return Ok((choice, identity, Some(key)));
