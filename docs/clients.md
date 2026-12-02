@@ -365,11 +365,12 @@ replaced). A refresh is routed by, in order:
 
 Learned routes and the probe apply only with
 `claude.account_auth_file_only: false`. Learned routes keep only SHA-256 digests of
-refresh tokens, with the account ID and email, in `claude-refresh-routes.json`
+refresh and access tokens, with the account ID and email, in `claude-refresh-routes.json`
 beside the configuration (the desktop app's data directory for `coportd`), and
 survive restarts. To read the response, the proxy asks the token endpoint for
-an uncompressed body. Usage still identifies unmatched access tokens via the
-profile API before routing.
+an uncompressed body. Access tokens learned from a relayed refresh route model
+and usage requests directly to that account without a profile probe; unknown
+access tokens still identify via the profile API before routing.
 
 The unprefixed `/v1/oauth/token` and explicit
 `/https://platform.claude.com/v1/oauth/token` paths are also supported, including

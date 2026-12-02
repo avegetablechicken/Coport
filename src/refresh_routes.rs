@@ -34,6 +34,11 @@ pub trait Account: Clone + Send + 'static {
     fn usernames(&self) -> &[String];
 }
 impl Account for ClaudeIdentity {
+    // External clients (e.g. account managers) keep the rotated opaque access
+    // token outside the saved login; learned with its refresh token, it routes
+    // model and usage calls without a profile probe, even after a restart.
+    const TRACK_ACCESS_TOKEN: bool = true;
+
     fn named_by(response: &serde_json::Value, _: Option<&Self>) -> Option<Self> {
         Self::token_response(response)
     }
@@ -171,6 +176,19 @@ impl<A: Account> RefreshRoutes<A> {
         self.learn_tokens(refresh_token, None, identity)
     }
 
+    /// Records a refresh token and, when tracked for `A`, its paired access
+    /// token as one generation.
+    pub(crate) fn learn_pair(
+        &self,
+        refresh_token: &str,
+        access_token: Option<&str>,
+        identity: &A,
+    ) -> std::io::Result<()> {
+        let access =
+            access_token.filter(|s| A::TRACK_ACCESS_TOKEN && crate::identity::valid_token(s));
+        self.learn_tokens(refresh_token, access, identity)
+    }
+
     fn learn_tokens(
         &self,
         refresh_token: &str,
@@ -294,7 +312,11 @@ mod tests {
         let learned = routes.identity("refresh-secret").unwrap();
         assert_eq!(learned.account_id, "acct-1");
         assert_eq!(learned.usernames, ["one@example.invalid"]);
+        let access = routes.access_identity("access-secret").unwrap();
+        assert_eq!(access.account_id, "acct-1");
+        assert_eq!(access.usernames, ["one@example.invalid"]);
         assert!(routes.identity("other").is_none());
+        assert!(routes.access_identity("other").is_none());
     }
 
     #[test]

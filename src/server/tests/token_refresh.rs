@@ -449,3 +449,121 @@ async fn codex_refresh_token_saved_in_two_homes_is_ambiguous() {
     let status = response.status();
     assert_eq!(status, 409, "{}", response.text().await.unwrap());
 }
+
+#[tokio::test]
+async fn claude_learned_access_tokens_route_usage_and_models_without_probe() {
+    let probe = fixture("http", "oauth_account").await;
+    let mut mapped = fixture("http", "ok").await;
+    let probe_endpoint = format!("http://127.0.0.1:{}", probe.addr.port());
+    let mapped_endpoint = format!("http://127.0.0.1:{}", mapped.addr.port());
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join(crate::refresh_routes::FILE);
+
+    // First run: refresh learns both refresh_token and access_token into the file.
+    let bootstrap = running_with_server(
+        &format!(
+            "proxies:\n  probe: {probe_endpoint}\n  mapped: {mapped_endpoint}\nclaude:\n  config_dirs: []\n  account_auth_file_only: false\n  base_url: https://upstream.invalid\n  routing:\n    account:\n      one@example.invalid: mapped\n    account_probe: probe\n"
+        ),
+        |_| {},
+        |server| server.with_refresh_routes(crate::refresh_routes::RefreshRoutes::load(file.clone())),
+    )
+    .await;
+    trust(&bootstrap, &probe, &probe_endpoint);
+    let refreshed = http()
+        .post(format!("{}/anthropic/v1/oauth/token", bootstrap.url))
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"first-refresh"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), 200);
+    let value: serde_json::Value = serde_json::from_str(&refreshed.text().await.unwrap()).unwrap();
+    assert_eq!(value["access_token"], "new-access");
+    drop(bootstrap);
+
+    // After restart, with NO account_probe / account_fallback / fallback at all,
+    // the learned access token still routes both /api/oauth/usage and /v1/messages.
+    let restarted = running_with_server(
+        &format!(
+            "proxies:\n  mapped: {mapped_endpoint}\nclaude:\n  config_dirs: []\n  account_auth_file_only: false\n  base_url: https://upstream.invalid\n  routing:\n    account:\n      one@example.invalid: mapped\n"
+        ),
+        |_| {},
+        |server| server.with_refresh_routes(crate::refresh_routes::RefreshRoutes::load(file.clone())),
+    )
+    .await;
+    trust(&restarted, &mapped, &mapped_endpoint);
+
+    let usage = http()
+        .get(format!("{}/anthropic/api/oauth/usage", restarted.url))
+        .header("authorization", "Bearer new-access")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(usage.status(), 200, "{}", usage.text().await.unwrap());
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT upstream.invalid:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/oauth/usage ")
+    );
+
+    let model = http()
+        .post(format!("{}/anthropic/v1/messages", restarted.url))
+        .header("authorization", "Bearer new-access")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-sonnet-4-6","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(model.status(), 200, "{}", model.text().await.unwrap());
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT upstream.invalid:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /v1/messages ")
+    );
+
+    // account_auth_file_only: true still rejects learned external access tokens.
+    let claude_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        claude_dir.path().join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"other-saved-token"}}"#,
+    )
+    .unwrap();
+    let file_only = running_with_server(
+        &format!(
+            "proxies:\n  mapped: {mapped_endpoint}\nclaude:\n  config_dirs: [{}]\n  account_auth_file_only: true\n  base_url: https://upstream.invalid\n  routing:\n    account:\n      one@example.invalid: mapped\n",
+            serde_json::to_string(claude_dir.path()).unwrap()
+        ),
+        |_| {},
+        |server| server.with_refresh_routes(crate::refresh_routes::RefreshRoutes::load(file.clone())),
+    )
+    .await;
+    let rejected = http()
+        .get(format!("{}/anthropic/api/oauth/usage", file_only.url))
+        .header("authorization", "Bearer new-access")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 401);
+}

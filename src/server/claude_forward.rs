@@ -164,7 +164,7 @@ impl Adapter for Claude {
             proxy,
             routes: server.refresh_routes.clone(),
             previous: learned,
-            sent: None,
+            sent: Some(token),
             observe: None,
         };
         server.relay_token_refresh(parts, bytes, route, log).await
@@ -175,7 +175,11 @@ impl Adapter for Claude {
     }
 
     async fn account(server: &Server, parts: &Parts, target: &Target) -> Result<ClaudeRoute> {
-        let route = server.config.claude.resolve(&parts.headers).await?;
+        let route = server
+            .config
+            .claude
+            .resolve_with(&parts.headers, Some(&server.refresh_routes))
+            .await?;
         // Validate against the matched credential's upstream, before any
         // OAuth profile lookup. Named settings can override the global base.
         route.url(target.rest())?;
@@ -233,7 +237,7 @@ impl Adapter for Claude {
             ClaudeRoute::Account(account) => Some(account),
             ClaudeRoute::Api(_) => None,
         };
-        let matched_account = account.is_some_and(|a| a.matched_login);
+        let matched_account = account.is_some_and(|a| a.matched_login || a.identity.is_some());
         let decoded_path = percent_encoding::percent_decode_str(url.path())
             .decode_utf8()
             .map_err(|_| Error::new(400, "Invalid Claude request path."))?;
@@ -255,7 +259,7 @@ impl Adapter for Claude {
             url,
             proxy: route.proxy().clone(),
             native_tls: matches!(&route, ClaudeRoute::Api(api) if api.custom_upstream),
-            renews: matched_account,
+            renews: account.is_some_and(|a| a.matched_login),
             claude_identity: account.and_then(|a| a.identity.clone()),
             cooldown: None,
             credential: Credential::Claude(route),

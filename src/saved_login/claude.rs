@@ -117,7 +117,7 @@ impl SavedLogin for Claude {
             .or_else(|| routed.cloned())
             .or_else(|| routes.identity(spent));
         if let Some(identity) = identity {
-            if let Err(error) = routes.learn(token, &identity) {
+            if let Err(error) = routes.learn_pair(token, access::<Self>(updated), &identity) {
                 server.logger.write(
                     "refresh_route_unsaved",
                     [("reason".to_owned(), error.to_string().into())]

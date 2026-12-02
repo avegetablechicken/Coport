@@ -6,6 +6,7 @@ use crate::{
         validate_upstream,
     },
     identity::{environment_key_with_shell, valid_token},
+    refresh_routes::RefreshRoutes,
     routing::api_keys::{ApiKeys, Read, Texts},
 };
 use hyper::HeaderMap;
@@ -504,6 +505,14 @@ impl Claude {
     }
 
     pub async fn resolve(&self, headers: &HeaderMap) -> Result<ClaudeRoute> {
+        self.resolve_with(headers, None).await
+    }
+
+    pub(crate) async fn resolve_with(
+        &self,
+        headers: &HeaderMap,
+        learned: Option<&RefreshRoutes<ClaudeIdentity>>,
+    ) -> Result<ClaudeRoute> {
         let auth = headers.get("authorization");
         let key = headers.get("x-api-key");
         if auth.is_some() && key.is_some() {
@@ -549,7 +558,9 @@ impl Claude {
             }
             if let Some((label, account)) = sources.pop() {
                 matched_account = true;
-                identity = account.claude_identity();
+                identity = account
+                    .claude_identity()
+                    .or_else(|| learned.and_then(|routes| routes.access_identity(token)));
                 match self.account_choice(identity.as_ref(), Some(label)) {
                     Ok(proxy) => matches.push((label, proxy)),
                     // Missing or stale local metadata can be resolved using the
@@ -613,6 +624,25 @@ impl Claude {
                 401,
                 "Claude token does not match a saved account credential.",
             ));
+        }
+        // An access token issued by a relayed refresh of a learned account
+        // routes directly to that account, without a profile lookup.
+        if bearer && !matched_account {
+            if let Some(identity) = learned.and_then(|routes| routes.access_identity(token)) {
+                let proxy = self.account_choice(Some(&identity), None)?;
+                let configured = self.mapped_choice(&identity).is_some();
+                return Ok(ClaudeRoute::Account(AccountRoute {
+                    token: token.into(),
+                    proxy,
+                    account_label: self.account_label(Some(&identity), "claude-account"),
+                    identity: Some(identity),
+                    matched_login: false,
+                    provider: Some("claude-account".into()),
+                    configured,
+                    needs_profile: false,
+                    ext: self.base_url.clone(),
+                }));
+            }
         }
         let needs_profile = local_needs_profile || (bearer && !matched_account);
         // A saved login is configured; a profile lookup decides for an
