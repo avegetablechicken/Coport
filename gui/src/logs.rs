@@ -69,6 +69,14 @@ impl Entry {
             _ => false,
         }
     }
+    /// Whether an upstream refused a request with a client error, which
+    /// retrying will not fix: anything 4xx but rate limiting (429).
+    pub fn is_upstream_refusal(&self) -> bool {
+        self.is_upstream_response()
+            && self
+                .status()
+                .is_some_and(|s| (400..500).contains(&s) && s != 429)
+    }
     pub fn duration_ms(&self) -> Option<u64> {
         self.get("duration_ms")?.parse().ok()
     }
@@ -150,6 +158,9 @@ struct Store {
     /// Model calls seen reaching their upstream as they happened, and the
     /// app of the latest; backfilled history is not counted.
     sent: Sent,
+    /// Requests seen refused by their upstream as they happened; see
+    /// `Entry::is_upstream_refusal`.
+    refused: u64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -194,6 +205,11 @@ impl LogFeed {
     /// Model calls seen reaching their upstream live.
     pub fn sent(&self) -> Sent {
         self.store.lock().unwrap().sent
+    }
+
+    /// Requests seen refused by their upstream live.
+    pub fn refused(&self) -> u64 {
+        self.store.lock().unwrap().refused
     }
 
     /// Snapshot of entries matching `keep`, newest last.
@@ -332,12 +348,16 @@ impl LogFeed {
                 event,
                 fields,
             };
-            if entry.is_model_call_sent()
-                && entry.time.is_some_and(|t| (now - t).abs() < live)
+            let is_live = entry.time.is_some_and(|t| (now - t).abs() < live);
+            if is_live
+                && entry.is_model_call_sent()
                 && let Some(service) = entry.service()
             {
                 s.sent.count += 1;
                 s.sent.latest = Some(service);
+            }
+            if is_live && entry.is_upstream_refusal() {
+                s.refused += 1;
             }
             s.entries.push_back(entry);
             if s.entries.len() > CAPACITY {
@@ -651,6 +671,48 @@ mod tests {
             )]));
             assert_eq!(feed.sent(), sent(3, Service::Claude));
         }
+    }
+
+    #[test]
+    fn counts_requests_refused_upstream_as_they_happen() {
+        use serde_json::json;
+        let feed = LogFeed {
+            store: Arc::new(Mutex::new(Store::default())),
+        };
+        let now = Local::now();
+        let old = now - chrono::Duration::minutes(5);
+        let call = |time: DateTime<Local>, status: &str| {
+            json!({"event":"upstream_response", "service":"claude", "model_call_id":"m",
+                "status":status, "timestamp":time.to_rfc3339()})
+        };
+        let usage = |time: DateTime<Local>, status: &str| {
+            json!({"event":"upstream_response", "service":"codex", "status":status,
+                "path":"/api/codex/usage", "timestamp":time.to_rfc3339()})
+        };
+        let lines = [
+            call(now, "400"),
+            call(now, "401"),
+            call(now, "403"),
+            // Rate limits and server errors pass on their own.
+            call(now, "429"),
+            call(now, "500"),
+            call(now, "200"),
+            // History read when the log is first opened.
+            call(old, "401"),
+            // Requests besides model calls count too.
+            usage(now, "404"),
+            usage(now, "429"),
+            // What the proxy itself told the client.
+            json!({"event":"request_finished", "model_call_id":"m", "status":"401",
+                "timestamp":now.to_rfc3339()}),
+        ];
+        let mut bytes = lines
+            .iter()
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+            .into_bytes();
+        assert!(feed.ingest(&mut bytes));
+        assert_eq!(feed.refused(), 4);
     }
 
     fn wait_for(cond: impl Fn() -> bool) {

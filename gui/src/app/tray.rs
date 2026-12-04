@@ -3,7 +3,8 @@
 //! A left click toggles the panel; the context menu (right click, or any
 //! click on GNOME) only offers the essentials. The lighthouse's lens turns
 //! half a circle when a model call reaches its upstream, its light in the
-//! app's color on the macOS menu bar.
+//! app's color on the macOS menu bar. When an upstream refuses a request with
+//! a client error other than rate limiting, a red alarm flashes behind it.
 
 use crate::{
     AppState,
@@ -16,7 +17,7 @@ use coport::routing::Service;
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -30,6 +31,12 @@ use tauri::{
 /// How long the lens takes for its half turn, and how many frames it shows.
 const TURN: Duration = Duration::from_millis(2200);
 const FRAMES: u32 = 66;
+
+/// How long one flash of the alarm takes, how many frames it shows, and how
+/// many flashes the latest refusal plays.
+const FLASH: Duration = Duration::from_millis(900);
+const FLASH_FRAMES: u32 = 27;
+const FLASHES: u32 = 4;
 
 /// What the tray currently shows, so updates only touch what changed.
 #[derive(Clone, PartialEq)]
@@ -48,6 +55,9 @@ pub struct Tray {
     /// Model calls sent upstream as of the last update.
     sent: AtomicU64,
     beacon: Mutex<Beacon>,
+    /// Requests refused upstream as of the last update.
+    refused: AtomicU64,
+    alarm: Mutex<Alarm>,
 }
 
 /// The icon, its menu and what they show, which only the main thread
@@ -62,6 +72,8 @@ struct Native {
     restart: MenuItem<Wry>,
     quit: MenuItem<Wry>,
     view: Mutex<Option<View>>,
+    /// Whether an alarm frame is showing, which the turn's frames leave alone.
+    alarming: AtomicBool,
 }
 
 use main_thread::{MainThread, MainThreadOnly, on_main_thread};
@@ -109,6 +121,13 @@ struct Beacon {
     playing: bool,
     /// The app of a call sent while a turn played, which turns once more.
     next: Option<Service>,
+}
+
+#[derive(Default)]
+struct Alarm {
+    playing: bool,
+    /// Flashes left; a refusal while the alarm plays starts the count again.
+    left: u32,
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -225,6 +244,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             },
         );
     }
+    let (sent, refused) = {
+        let state = app.state::<AppState>();
+        let core = state.core.lock().unwrap();
+        (core.logs.sent().count, core.logs.refused())
+    };
     app.manage(Tray {
         native: MainThreadOnly::new(Native {
             icon,
@@ -235,18 +259,13 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             restart,
             quit,
             view: Mutex::new(None),
+            alarming: AtomicBool::new(false),
         }),
         traffic: Mutex::new(None),
-        sent: AtomicU64::new(
-            app.state::<AppState>()
-                .core
-                .lock()
-                .unwrap()
-                .logs
-                .sent()
-                .count,
-        ),
+        sent: AtomicU64::new(sent),
         beacon: Mutex::default(),
+        refused: AtomicU64::new(refused),
+        alarm: Mutex::default(),
     });
     sync(app);
     Ok(())
@@ -352,7 +371,7 @@ fn sync_on_main_thread(app: &AppHandle, main: &MainThread) {
     let Some(tray) = app.try_state::<Tray>() else {
         return;
     };
-    let (view, sent) = {
+    let (view, sent, refused) = {
         let state = app.state::<AppState>();
         let core = state.core.lock().unwrap();
         let phase = core.controller.phase();
@@ -373,7 +392,7 @@ fn sync_on_main_thread(app: &AppHandle, main: &MainThread) {
             running: matches!(phase, Phase::Running { .. }),
             busy: core.controller.busy(),
         };
-        (view, core.logs.sent())
+        (view, core.logs.sent(), core.logs.refused())
     };
     let native = tray.native(main);
     let mut last = native.view.lock().unwrap();
@@ -415,6 +434,98 @@ fn sync_on_main_thread(app: &AppHandle, main: &MainThread) {
         && let Some(service) = sent.latest
     {
         turn(app, &tray, service);
+    }
+    if tray.refused.swap(refused, Ordering::Relaxed) < refused && running {
+        alarm(app, &tray);
+    }
+}
+
+/// Flashes the alarm from a worker thread, as the turn plays. A refusal while
+/// it flashes starts the count of flashes again.
+fn alarm(app: &AppHandle, tray: &Tray) {
+    {
+        let mut alarm = tray.alarm.lock().unwrap();
+        alarm.left = FLASHES;
+        if alarm.playing {
+            return;
+        }
+        alarm.playing = true;
+    }
+    let worker = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tray-alarm".into())
+        .spawn(move || {
+            loop {
+                {
+                    let tray = worker.state::<Tray>();
+                    let mut alarm = tray.alarm.lock().unwrap();
+                    if alarm.left == 0 {
+                        on_main_thread(&worker, |app, main| show_alarm(app, main, None));
+                        alarm.playing = false;
+                        return;
+                    }
+                    alarm.left -= 1;
+                }
+                flash(&worker);
+            }
+        });
+    if spawned.is_err() {
+        tray.alarm.lock().unwrap().playing = false;
+    }
+}
+
+/// One flash, paced by the clock like a turn.
+fn flash(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let dark = menu_bar_is_dark(app);
+    let start = Instant::now();
+    for i in 1..=FLASH_FRAMES {
+        let level = flash_level(i as f32 / FLASH_FRAMES as f32);
+        #[cfg(target_os = "macos")]
+        let frame = Image::new_owned(icon::alarm(44, level, dark), 44, 44);
+        #[cfg(not(target_os = "macos"))]
+        let frame = Image::new_owned(icon::alarm_badge(64, level), 64, 64);
+        std::thread::sleep(
+            (start + FLASH * i / FLASH_FRAMES).saturating_duration_since(Instant::now()),
+        );
+        on_main_thread(app, move |app, main| show_alarm(app, main, Some(frame)));
+    }
+}
+
+/// How red the alarm is at `progress` through a flash: quickly on, held, then
+/// off before the next.
+fn flash_level(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    let step = |e0: f32, e1: f32| {
+        let t = ((p - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    step(0.0, 0.15) * (1.0 - step(0.55, 0.8))
+}
+
+/// Shows a frame of the alarm while the proxy still runs, or with `None` the
+/// icon for the current status once it is over.
+fn show_alarm(app: &AppHandle, main: &MainThread, frame: Option<Image<'static>>) {
+    let Some(tray) = app.try_state::<Tray>() else {
+        return;
+    };
+    let native = tray.native(main);
+    let view = native.view.lock().unwrap();
+    let Some(status) = view.as_ref().map(|v| v.status) else {
+        return;
+    };
+    match frame {
+        Some(frame) if status == Status::Running => {
+            native.alarming.store(true, Ordering::Relaxed);
+            let _ = native.icon.set_icon_with_as_template(Some(frame), false);
+        }
+        Some(_) => {}
+        None => {
+            native.alarming.store(false, Ordering::Relaxed);
+            let _ = native
+                .icon
+                .set_icon_with_as_template(Some(image(status)), cfg!(target_os = "macos"));
+        }
     }
 }
 
@@ -773,12 +884,15 @@ fn menu_bar_is_dark(app: &AppHandle) -> bool {
 
 /// Shows a frame of the turn while the proxy still runs, or with `None` the
 /// icon for the current status. A status update during a turn has already set
-/// its own icon, which later frames leave alone.
+/// its own icon, which later frames leave alone, as they do the alarm's.
 fn show_frame(app: &AppHandle, main: &MainThread, frame: Option<Image<'static>>) {
     let Some(tray) = app.try_state::<Tray>() else {
         return;
     };
     let native = tray.native(main);
+    if native.alarming.load(Ordering::Relaxed) {
+        return;
+    }
     let view = native.view.lock().unwrap();
     let Some(status) = view.as_ref().map(|v| v.status) else {
         return;
@@ -807,6 +921,17 @@ fn image(status: Status) -> Image<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alarm_flash_comes_on_holds_and_goes_off() {
+        assert_eq!(flash_level(0.0), 0.0);
+        assert_eq!(flash_level(1.0), 0.0);
+        assert!(flash_level(0.1) > 0.5);
+        for p in [0.15, 0.3, 0.55] {
+            assert_eq!(flash_level(p), 1.0);
+        }
+        assert_eq!(flash_level(0.8), 0.0);
+    }
 
     #[test]
     fn failures_are_not_described_as_failed_starts() {

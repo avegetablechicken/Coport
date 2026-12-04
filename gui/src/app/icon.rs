@@ -5,7 +5,8 @@
 //! the lens turns half a circle when a model call reaches its upstream. The
 //! badge's beams always shine while it is lit, the menu bar glyph's only during
 //! a turn. The badge is set at dusk, a clay sky over a teal sea, after Claude
-//! and Codex.
+//! and Codex. When an upstream refuses a request, a red alarm flashes
+//! behind the glyph, or over the badge's sky.
 
 #[cfg(target_os = "macos")]
 use coport::routing::Service;
@@ -34,6 +35,8 @@ const WHITE: Rgba = [1.0, 1.0, 1.0, 1.0];
 const GREEN: Rgba = [0.20, 0.78, 0.42, 1.0];
 const GREY: Rgba = [0.62, 0.64, 0.68, 1.0];
 const RED: Rgba = [0.94, 0.30, 0.30, 1.0];
+/// The alarm's background, the system's red.
+const ALARM: Rgba = [1.0, 0.231, 0.188, 1.0];
 
 /// The water line: two sine periods across the bottom, thinning to its ends.
 const WAVE: Wave = Wave {
@@ -103,6 +106,28 @@ pub fn beacon(size: u32, turn: Turn, service: Service, dark: bool) -> Vec<u8> {
     glyph(size, Status::Running, turn, ink, rgb(accent(service)))
 }
 
+/// A frame of the alarm for the macOS menu bar: a red rounded square at
+/// `level` behind the lit lighthouse, whose ink turns white with it. At 0 it is
+/// the template in the bar's ink, so it starts and ends without a jump.
+#[cfg(target_os = "macos")]
+pub fn alarm(size: u32, level: f32, dark: bool) -> Vec<u8> {
+    let bar = if dark {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        [0.0, 0.0, 0.0, 0.85]
+    };
+    let level = level.clamp(0.0, 1.0);
+    let ink = mix(bar, WHITE, level);
+    raster(size, |x, y| {
+        let mut px = [0.0; 4];
+        let back = coverage(rounded_rect_sdf(x, y, 0.5, 0.5, 0.5, 0.5, 0.2));
+        over(&mut px, ALARM, back * level);
+        let (gx, gy) = glyph_space(x, y);
+        over(&mut px, ink, coverage(tower_sdf(gx, gy, true)));
+        px
+    })
+}
+
 /// The app's color: the leading shade of its traffic share in the panel, but
 /// for Claude a more orange one, as the panel's reads red in a thin beam
 /// against the bar.
@@ -127,9 +152,6 @@ fn rgb(hex: u32) -> Rgba {
 /// calls has none.
 #[cfg(target_os = "macos")]
 fn glyph(size: u32, status: Status, turn: Turn, ink: Rgba, accent: Rgba) -> Vec<u8> {
-    const SCALE: f32 = 0.88;
-    // Center between the roof tip (including its stroke) and the tower base.
-    const CENTER_Y: f32 = (0.13 - 0.012 + 0.84) * 0.5;
     let lens = Lens::new(turn.angle);
     // Light becomes opaque as it takes the accent.
     let tinted = |w: f32| {
@@ -138,7 +160,7 @@ fn glyph(size: u32, status: Status, turn: Turn, ink: Rgba, accent: Rgba) -> Vec<
         color
     };
     raster(size, |x, y| {
-        let (gx, gy) = ((x - 0.5) / SCALE + 0.5, (y - 0.5) / SCALE + CENTER_Y);
+        let (gx, gy) = glyph_space(x, y);
         let mut px = [0.0; 4];
         if status != Status::Running {
             over(&mut px, ink, coverage(tower_sdf(gx, gy, false)) * 0.6);
@@ -172,9 +194,35 @@ fn glyph(size: u32, status: Status, turn: Turn, ink: Rgba, accent: Rgba) -> Vec<
     })
 }
 
+/// Where a point of the menu bar image lies in the lighthouse's unit square,
+/// which is scaled up and centered between the roof tip and the tower base.
+#[cfg(target_os = "macos")]
+fn glyph_space(x: f32, y: f32) -> (f32, f32) {
+    const SCALE: f32 = 0.88;
+    // Center between the roof tip (including its stroke) and the tower base.
+    const CENTER_Y: f32 = (0.13 - 0.012 + 0.84) * 0.5;
+    ((x - 0.5) / SCALE + 0.5, (y - 0.5) / SCALE + CENTER_Y)
+}
+
 /// Colored badge for Windows and Linux trays and the window icon. Its beams
 /// follow `turn` but stay white, since the badge's sky and sea are the colors.
 pub fn badge(size: u32, status: Option<Status>, turn: Turn) -> Vec<u8> {
+    painted_badge(size, status, turn, 0.0)
+}
+
+/// A frame of the alarm for Windows and Linux trays: the running badge with
+/// its sky and sea turned red at `level`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn alarm_badge(size: u32, level: f32) -> Vec<u8> {
+    painted_badge(
+        size,
+        Some(Status::Running),
+        Turn::REST,
+        level.clamp(0.0, 1.0),
+    )
+}
+
+fn painted_badge(size: u32, status: Option<Status>, turn: Turn, alarm: f32) -> Vec<u8> {
     const OFFSET: f32 = 0.10;
     const SCALE: f32 = 0.80;
     let lit = status.is_none_or(|s| s == Status::Running);
@@ -184,7 +232,7 @@ pub fn badge(size: u32, status: Option<Status>, turn: Turn) -> Vec<u8> {
         // Rounded-square badge with a dusk gradient.
         let badge = coverage(rounded_rect_sdf(x, y, 0.5, 0.5, 0.46, 0.46, 0.22));
         if badge > 0.0 {
-            over(&mut px, gradient(&DUSK, y), badge);
+            over(&mut px, mix(gradient(&DUSK, y), ALARM, alarm), badge);
         }
         let (gx, gy) = ((x - OFFSET) / SCALE, (y - OFFSET) / SCALE);
         if lit {
@@ -816,6 +864,41 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn badge_alarm_turns_the_sky_red() {
+        let running = badge(64, Some(Status::Running), Turn::REST);
+        assert_eq!(alarm_badge(64, 0.0), running);
+        let full = alarm_badge(64, 1.0);
+        // The sky's top left, clear of the lighthouse and its halo.
+        let i = (8 * 64 + 8) * 4;
+        let (sky, red) = (&running[i..i + 4], &full[i..i + 4]);
+        assert!(red[0] > 240 && red[1] < 80 && red[2] < 80, "{red:?}");
+        assert!(red[0] > sky[0] + 40, "{sky:?} {red:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn menu_bar_alarm_flashes_red_behind_a_white_lighthouse() {
+        for dark in [false, true] {
+            // At rest it is the lit template in the bar's ink.
+            let rest = alarm(44, 0.0, dark);
+            assert_eq!(rest, beacon(44, Turn::REST, Service::Claude, dark));
+            let full = alarm(44, 1.0, dark);
+            // A corner inside the rounding is red, the lantern white.
+            let at = |x: usize, y: usize| &full[(y * 44 + x) * 4..][..4];
+            let corner = at(8, 3);
+            assert!(
+                corner[3] == 255 && corner[0] > 240 && corner[1] < 80,
+                "{corner:?}"
+            );
+            let lantern = at(22, 15);
+            assert!(lantern.iter().all(|&c| c > 245), "{lantern:?}");
+            // The very corner stays clear, rounded off.
+            assert_eq!(at(0, 0)[3], 0);
+            assert!(alpha(&alarm(44, 0.5, dark)) < alpha(&full));
         }
     }
 
