@@ -156,6 +156,34 @@ function recentBlock() {
     : `<div class="placeholder">${ui.snap.phase.state === "running" ? "Waiting for the first request…" : "Start the proxy to see requests."}</div>`;
   return block("Recent Requests", aside, body, "log");
 }
+const ROUTE_FAILURE_REASON = {
+  proxy_authentication: "Proxy authentication required",
+  connection_refused: "Connection refused",
+  timeout: "Timed out",
+  connect: "Connection failed",
+  request: "Request failed",
+  transport_error: "Transport error",
+  transport_configuration: "Transport configuration error",
+  tunnel_transport_error: "Tunnel transport error",
+  connect_rejected: "Proxy rejected CONNECT",
+};
+function routeFailureReason(reason) {
+  if (!reason) return "";
+  return ROUTE_FAILURE_REASON[reason] ?? reason.replace(/_/g, " ");
+}
+function routeFailureTooltip(details) {
+  if (!details?.length) return "";
+  return details
+    .map((item) => {
+      const status = item?.status != null ? `HTTP ${item.status}` : "";
+      const reason = routeFailureReason(item?.reason);
+      const summary = [status, reason].filter(Boolean).join(": ");
+      if (!summary) return "";
+      return details.length > 1 && item.origin ? `${item.origin} — ${summary}` : summary;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
 function proxiesBlock() {
   const d = ui.snap.config.details;
   if (!d) return "";
@@ -170,6 +198,7 @@ function proxiesBlock() {
           const state = probe?.state ?? "idle";
           // A reachable proxy with failing destinations is not fully available.
           const routeFailing = state === "ok" && p.routeFailures?.length > 0;
+          const routeTip = routeFailing ? routeFailureTooltip(p.routeFailureDetails) : "";
           const dot = routeFailing ? "warn" : ({ ok: "running", error: "failed" }[state] ?? "");
           let value = state === "pending" ? "" : `<span class="faint">—</span>`;
           if (state === "ok") value = probe.ms == null ? "Available" : `${probe.ms} ms`;
@@ -187,7 +216,7 @@ function proxiesBlock() {
             <span class="proxy-heading">${tag(p.name)}<span class="row-value">${value}</span></span>
             <button class="icon-btn${state === "pending" ? " probing" : ""}" data-action="probe" data-name="${esc(p.name)}" data-tip="Test" aria-label="Test ${esc(p.name)}" aria-busy="${state === "pending"}">${ICON.restart}</button>
             <span class="row-sub">${esc(shown)}${exit}</span>
-            ${routeFailing ? `<span class="row-sub proxy-route-warning">Route unavailable: ${p.routeFailures.map(esc).join(", ")}</span>` : ""}
+            ${routeFailing ? `<span class="row-sub proxy-route-warning"${routeTip ? ` tabindex="0" data-tip="${esc(routeTip)}"` : ""}>Route unavailable: ${p.routeFailures.map(esc).join(", ")}</span>` : ""}
           </div>`;
         })
         .join("")

@@ -144,7 +144,10 @@ async fn http_connect(socket: &mut Socket, proxy: &Url, host: &str, port: u16) -
         .code
         .is_some_and(|status| (200..300).contains(&status))
     {
-        return Err(Error::config("Outbound proxy rejected CONNECT."));
+        return Err(match response.code {
+            Some(code) => Error::new(code, "Outbound proxy rejected CONNECT."),
+            None => Error::config("Outbound proxy rejected CONNECT."),
+        });
     }
     Ok(())
 }

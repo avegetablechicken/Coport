@@ -621,6 +621,14 @@ fn matches_search(e: &Entry, mode: &str, needle: &str) -> bool {
     }
 }
 
+fn entry_u16(entry: &Entry, key: &str) -> Option<u16> {
+    match entry.fields.get(key)? {
+        serde_json::Value::Number(n) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
 /// Business destinations are independent of the standalone proxy test.
 /// Refreshing the test must not erase route warnings or let traffic rewrite
 /// its pending state, measured latency, exit address, or failure.
@@ -630,7 +638,7 @@ fn sync_route_health(
     now: SystemTime,
 ) {
     for proxy in &mut details.proxies {
-        let mut destinations = BTreeMap::<String, bool>::new();
+        let mut destinations = BTreeMap::<String, (bool, Option<RouteFailureDto>)>::new();
         for ((_, origin, _), entry) in health
             .range((proxy.endpoint.clone(), String::new(), String::new())..)
             .take_while(|((endpoint, _, _), _)| *endpoint == proxy.endpoint)
@@ -648,12 +656,30 @@ fn sync_route_health(
             };
             // As with route selection, any working transport for a destination
             // keeps that destination available.
-            *destinations.entry(origin.clone()).or_default() |= available;
+            let state = destinations.entry(origin.clone()).or_insert((false, None));
+            state.0 |= available;
+            if !available {
+                let status = entry_u16(entry, "upstream_status");
+                let reason = entry.get("reason").map(str::to_owned);
+                if status.is_some() || reason.is_some() || state.1.is_none() {
+                    state.1 = Some(RouteFailureDto {
+                        origin: origin.clone(),
+                        status,
+                        reason,
+                    });
+                }
+            }
         }
-        proxy.route_failures = destinations
-            .into_iter()
-            .filter_map(|(origin, available)| (!available).then_some(origin))
-            .collect();
+        proxy.route_failures.clear();
+        proxy.route_failure_details.clear();
+        for (origin, (available, detail)) in destinations {
+            if !available {
+                proxy.route_failures.push(origin);
+                if let Some(detail) = detail {
+                    proxy.route_failure_details.push(detail);
+                }
+            }
+        }
     }
 }
 
@@ -670,6 +696,7 @@ fn details(config: &Config, probes: &BTreeMap<String, (Probe, SystemTime)>) -> C
                 endpoint: redacted_endpoint(endpoint),
                 local: crate::proxy::is_local_network(endpoint),
                 route_failures: Vec::new(),
+                route_failure_details: Vec::new(),
                 probe: probes.get(name).map(|(p, _)| match p {
                     Probe::Pending => ProbeDto {
                         state: "pending",
@@ -931,6 +958,19 @@ struct ProxyDto {
     /// Failed business destinations; never used as standalone test results.
     #[serde(rename = "routeFailures")]
     route_failures: Vec<String>,
+    /// Upstream status code and reason for each failing destination.
+    #[serde(rename = "routeFailureDetails", skip_serializing_if = "Vec::is_empty")]
+    route_failure_details: Vec<RouteFailureDto>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RouteFailureDto {
+    origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -1381,6 +1421,79 @@ mod tests {
         health.clear();
         super::sync_route_health(&mut result, &health, now);
         assert!(result.proxies.iter().all(|p| p.route_failures.is_empty()));
+        assert!(
+            result
+                .proxies
+                .iter()
+                .all(|p| p.route_failure_details.is_empty())
+        );
+    }
+
+    #[test]
+    fn route_failure_details_carry_upstream_status_and_reason() {
+        use std::{collections::BTreeMap, time::SystemTime};
+        let config = parse_config("listen_port: 8787\nrequest_timeout_seconds: 30\nproxies:\n  used: http://127.0.0.1:12345\n").unwrap();
+        let now = SystemTime::now();
+        let health = BTreeMap::from([
+            (
+                (
+                    "http://127.0.0.1:12345".into(),
+                    "https://a.example/".into(),
+                    "http".into(),
+                ),
+                Entry {
+                    seq: 1,
+                    time: Some(now.into()),
+                    event: "route_health".into(),
+                    fields: serde_json::from_value(serde_json::json!({
+                        "available": "false",
+                        "upstream_status": 407,
+                        "reason": "proxy_authentication",
+                    }))
+                    .unwrap(),
+                },
+            ),
+            (
+                (
+                    "http://127.0.0.1:12345".into(),
+                    "https://b.example/".into(),
+                    "http".into(),
+                ),
+                Entry {
+                    seq: 2,
+                    time: Some(now.into()),
+                    event: "route_health".into(),
+                    fields: serde_json::from_value(serde_json::json!({
+                        "available": "false",
+                        "upstream_status": "403",
+                        "reason": "connect_rejected",
+                    }))
+                    .unwrap(),
+                },
+            ),
+        ]);
+        let mut result = super::details(&config, &BTreeMap::new());
+        super::sync_route_health(&mut result, &health, now);
+        let used = &result.proxies[0];
+        assert_eq!(
+            used.route_failures,
+            ["https://a.example/", "https://b.example/"]
+        );
+        assert_eq!(
+            used.route_failure_details,
+            vec![
+                super::RouteFailureDto {
+                    origin: "https://a.example/".into(),
+                    status: Some(407),
+                    reason: Some("proxy_authentication".into()),
+                },
+                super::RouteFailureDto {
+                    origin: "https://b.example/".into(),
+                    status: Some(403),
+                    reason: Some("connect_rejected".into()),
+                },
+            ]
+        );
     }
 
     #[test]

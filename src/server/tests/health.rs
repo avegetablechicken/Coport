@@ -340,6 +340,52 @@ async fn homepage_failure_does_not_disable_a_working_tunnel() {
 }
 
 #[tokio::test]
+async fn failed_probe_captures_upstream_status_and_reason() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        // First probe: HEAD gets 407 directly.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_response_head(&mut socket).await;
+        assert!(head.starts_with("HEAD "));
+        socket
+            .write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        // Second probe: HEAD drops, fallback CONNECT returns 403.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_response_head(&mut socket).await;
+        assert!(head.starts_with("HEAD "));
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_response_head(&mut socket).await;
+        assert!(head.starts_with("CONNECT example.invalid:80 "));
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let running = running("").await;
+    let key = ProbeKey {
+        endpoint,
+        origin: "http://example.invalid/".into(),
+        native_tls: false,
+    };
+    let auth = running.server.probe_detail(&key).await;
+    assert_eq!(auth.result, ProbeResult::HardFailure);
+    assert_eq!(auth.status, Some(407));
+    assert_eq!(auth.reason, Some("proxy_authentication"));
+
+    let rejected = running.server.probe_detail(&key).await;
+    assert_eq!(rejected.result, ProbeResult::Transient);
+    assert_eq!(rejected.status, Some(403));
+    assert_eq!(rejected.reason, Some("connect_rejected"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_failed_probe_cannot_override_a_successful_request() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

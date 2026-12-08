@@ -36,6 +36,12 @@ pub(super) enum ProbeResult {
     Transient,
     HardFailure,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ProbeObservation {
+    pub(super) result: ProbeResult,
+    pub(super) status: Option<u16>,
+    pub(super) reason: Option<&'static str>,
+}
 #[derive(Default)]
 pub(super) struct ProbeHealth {
     pub(super) initialized: bool,
@@ -44,25 +50,41 @@ pub(super) struct ProbeHealth {
     pub(super) next_check: Option<Instant>,
     pub(super) revision: u64,
     pub(super) monitored: bool,
+    pub(super) last_status: Option<u16>,
+    pub(super) last_reason: Option<&'static str>,
     // Serialize cold probes without holding the health state across network I/O.
     initial_probe: Arc<tokio::sync::Mutex<()>>,
 }
 impl ProbeHealth {
+    #[cfg(test)]
     pub(super) fn observe(&mut self, result: ProbeResult) {
+        self.observe_detail(ProbeObservation {
+            result,
+            status: None,
+            reason: None,
+        });
+    }
+    pub(super) fn observe_detail(&mut self, observation: ProbeObservation) {
         self.initialized = true;
         self.revision += 1;
-        match result {
+        match observation.result {
             ProbeResult::Healthy => {
                 self.failures = 0;
                 self.unavailable = false;
+                self.last_status = None;
+                self.last_reason = None;
             }
             ProbeResult::Transient => {
                 self.failures = self.failures.saturating_add(1);
                 self.unavailable |= self.failures >= 3;
+                self.last_status = observation.status;
+                self.last_reason = observation.reason;
             }
             ProbeResult::HardFailure => {
                 self.failures = self.failures.saturating_add(1);
                 self.unavailable = true;
+                self.last_status = observation.status;
+                self.last_reason = observation.reason;
             }
         }
         let interval = if self.failures == 0 {
@@ -120,43 +142,54 @@ impl Deadline {
 #[derive(Clone, Copy)]
 struct Failure {
     health: ProbeResult,
+    status: Option<u16>,
     reason: &'static str,
     retryable: bool,
 }
 impl Failure {
     fn http(error: &reqwest::Error) -> Self {
         let hard = hard_probe_failure(error);
+        let reason = hard.unwrap_or(if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "connect"
+        } else if error.is_request() {
+            "request"
+        } else {
+            "transport_error"
+        });
         Self {
             health: if hard.is_some() {
                 ProbeResult::HardFailure
             } else {
                 ProbeResult::Transient
             },
-            reason: hard.unwrap_or(if error.is_timeout() {
-                "timeout"
-            } else if error.is_connect() {
-                "connect"
-            } else if error.is_request() {
-                "request"
-            } else {
-                "transport_error"
-            }),
+            status: error
+                .status()
+                .map(|s| s.as_u16())
+                .or_else(|| (reason == "proxy_authentication").then_some(407)),
+            reason,
             retryable: hard != Some("proxy_authentication")
                 && (error.is_timeout() || error.is_connect() || error.is_request()),
         }
     }
     fn tunnel(error: &Error) -> Self {
         let hard = error.status == 407 || error.message == "CONNECT connection refused.";
+        let connect_status =
+            (error.message == "Outbound proxy rejected CONNECT.").then_some(error.status);
         Self {
             health: if hard {
                 ProbeResult::HardFailure
             } else {
                 ProbeResult::Transient
             },
+            status: (error.status == 407).then_some(407).or(connect_status),
             reason: if error.status == 407 {
                 "proxy_authentication"
             } else if hard {
                 "connection_refused"
+            } else if connect_status.is_some() {
+                "connect_rejected"
             } else if error.message == "Outbound operation timed out." {
                 "timeout"
             } else {
@@ -171,6 +204,22 @@ fn response_health(status: reqwest::StatusCode) -> ProbeResult {
         ProbeResult::HardFailure
     } else {
         ProbeResult::Healthy
+    }
+}
+fn response_observation(status: reqwest::StatusCode) -> ProbeObservation {
+    let result = response_health(status);
+    if result == ProbeResult::HardFailure {
+        ProbeObservation {
+            result,
+            status: Some(status.as_u16()),
+            reason: Some("proxy_authentication"),
+        }
+    } else {
+        ProbeObservation {
+            result,
+            status: None,
+            reason: None,
+        }
     }
 }
 
@@ -274,11 +323,11 @@ impl Server {
                 if !cached.initialized {
                     let revision = cached.revision;
                     drop(cached);
-                    let result = deadline.run(self.probe(&key)).await?;
+                    let observation = deadline.run(self.probe_detail(&key)).await?;
                     cached = deadline.run(state.lock()).await?;
                     // As with background probes, newer request evidence wins.
                     if cached.revision == revision {
-                        cached.observe(result);
+                        cached.observe_detail(observation);
                         self.log_health(&key, &cached, "probe");
                     }
                 }
@@ -298,7 +347,12 @@ impl Server {
             "No available outbound proxy in the configured list.",
         ))
     }
+    #[cfg(test)]
     pub(super) async fn probe(&self, key: &ProbeKey) -> ProbeResult {
+        self.probe_detail(key).await.result
+    }
+
+    pub(super) async fn probe_detail(&self, key: &ProbeKey) -> ProbeObservation {
         let deadline = Deadline::new(self.config.request_timeout_seconds.min(7.0));
         let mut reason = "http_response";
         let mut status = None;
@@ -322,6 +376,7 @@ impl Server {
                 Err(error) => {
                     let failure = Failure::http(&error);
                     reason = failure.reason;
+                    status = failure.status;
                     failure.health
                 }
             },
@@ -336,14 +391,20 @@ impl Server {
             match self.open_tunnel(key, deadline.cap(2.0)).await {
                 Ok(_) => {
                     reason = "tunnel_connected";
+                    status = None;
                     ProbeResult::Healthy
                 }
                 Err(error) => {
                     let failure = Failure::tunnel(&error);
                     if failure.health == ProbeResult::HardFailure {
                         reason = failure.reason;
+                        status = failure.status;
                         failure.health
                     } else {
+                        if status.is_none() && failure.status.is_some() {
+                            status = failure.status;
+                            reason = failure.reason;
+                        }
                         result
                     }
                 }
@@ -352,7 +413,11 @@ impl Server {
             result
         };
         self.log_probe(key, result, reason, status);
-        result
+        ProbeObservation {
+            result,
+            status: (result != ProbeResult::Healthy).then_some(status).flatten(),
+            reason: (result != ProbeResult::Healthy).then_some(reason),
+        }
     }
 
     fn log_probe(&self, key: &ProbeKey, result: ProbeResult, reason: &str, status: Option<u16>) {
@@ -382,7 +447,11 @@ impl Server {
     ) {
         self.record_health(
             &ProbeKey::http(endpoint, destination, native_tls),
-            ProbeResult::Healthy,
+            ProbeObservation {
+                result: ProbeResult::Healthy,
+                status: None,
+                reason: None,
+            },
             "request",
         )
         .await;
@@ -412,18 +481,28 @@ impl Server {
         probes.entry(key.clone()).or_default().clone()
     }
     fn log_health(&self, key: &ProbeKey, health: &ProbeHealth, source: &str) {
-        self.logger.write("route_health", json!({
+        let mut fields = json!({
             "proxy_endpoint": redacted_endpoint(&key.endpoint), "origin": key.origin,
             "transport": "http", "source": source,
             "available": (!health.unavailable).to_string(),
             "health": if health.unavailable { "unavailable" } else if health.failures > 0 { "suspect" } else { "healthy" },
             "consecutive_failures": health.failures.to_string(),
-        }).as_object().unwrap().clone());
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        if let Some(status) = health.last_status {
+            fields.insert("upstream_status".into(), json!(status));
+        }
+        if let Some(reason) = health.last_reason {
+            fields.insert("reason".into(), json!(reason));
+        }
+        self.logger.write("route_health", fields);
     }
-    async fn record_health(&self, key: &ProbeKey, result: ProbeResult, source: &str) {
+    async fn record_health(&self, key: &ProbeKey, observation: ProbeObservation, source: &str) {
         let state = self.health_state(key);
         let mut cached = state.lock().await;
-        cached.observe(result);
+        cached.observe_detail(observation);
         self.log_health(key, &cached, source);
     }
 
@@ -445,11 +524,11 @@ impl Server {
                     }
                     _ => return,
                 };
-                let result = self.probe(&key).await;
+                let observation = self.probe_detail(&key).await;
                 let mut cached = state.lock().await;
                 // A real request may have succeeded during this probe.
                 if cached.revision == revision {
-                    cached.observe(result);
+                    cached.observe_detail(observation);
                     self.log_health(&key, &cached, "probe");
                 }
             })
@@ -516,6 +595,7 @@ impl Server {
         let client = self.client_transport(endpoint, native_tls)?;
         let mut failure = Failure {
             health: ProbeResult::Transient,
+            status: None,
             reason: "timeout",
             retryable: false,
         };
@@ -536,7 +616,7 @@ impl Server {
             }
             match client.execute(outgoing).await {
                 Ok(response) => {
-                    self.record_health(&key, response_health(response.status()), "request")
+                    self.record_health(&key, response_observation(response.status()), "request")
                         .await;
                     return Ok(response);
                 }
@@ -568,7 +648,16 @@ impl Server {
             tokio::time::sleep(delay).await;
         }
         log.field("transport_error", failure.reason);
-        self.record_health(&key, failure.health, "request").await;
+        self.record_health(
+            &key,
+            ProbeObservation {
+                result: failure.health,
+                status: failure.status,
+                reason: Some(failure.reason),
+            },
+            "request",
+        )
+        .await;
         Err(Error::config(
             "Upstream transport failed; no direct fallback was attempted.",
         ))

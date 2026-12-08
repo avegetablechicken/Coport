@@ -104,6 +104,58 @@ test("route failures appear only after the proxy itself is reachable", () => {
   assert.match(render({ state: "ok", ms: 50 }, { ...proxy, routeFailures: [] }), /dot running/);
 });
 
+test("route unavailable text shows a tooltip with upstream status and reason when proxy is reachable", () => {
+  const single = render(
+    { state: "ok", ms: 42 },
+    {
+      routeFailures: ["https://chatgpt.com/"],
+      routeFailureDetails: [
+        { origin: "https://chatgpt.com/", status: 407, reason: "proxy_authentication" },
+      ],
+    },
+  );
+  assert.match(
+    single,
+    /<span class="row-sub proxy-route-warning" tabindex="0" data-tip="HTTP 407: Proxy authentication required">Route unavailable: https:\/\/chatgpt\.com\/<\/span>/,
+  );
+
+  const reasonOnly = render(
+    { state: "ok", ms: 42 },
+    {
+      routeFailures: ["https://chatgpt.com/"],
+      routeFailureDetails: [{ origin: "https://chatgpt.com/", reason: "timeout" }],
+    },
+  );
+  assert.match(
+    reasonOnly,
+    /<span class="row-sub proxy-route-warning" tabindex="0" data-tip="Timed out">Route unavailable: https:\/\/chatgpt\.com\/<\/span>/,
+  );
+
+  const multi = render(
+    { state: "ok", ms: 42 },
+    {
+      routeFailures: ["https://a.example/", "https://b.example/"],
+      routeFailureDetails: [
+        { origin: "https://a.example/", status: 403, reason: "connect_rejected" },
+        { origin: "https://b.example/", reason: "connection_refused" },
+      ],
+    },
+  );
+  assert.match(
+    multi,
+    /data-tip="https:\/\/a\.example\/ — HTTP 403: Proxy rejected CONNECT\nhttps:\/\/b\.example\/ — Connection refused"/,
+  );
+
+  const noDetails = render(
+    { state: "ok", ms: 42 },
+    { routeFailures: ["https://chatgpt.com/"] },
+  );
+  assert.match(
+    noDetails,
+    /<span class="row-sub proxy-route-warning">Route unavailable: https:\/\/chatgpt\.com\/<\/span>/,
+  );
+});
+
 test("proxy refresh spins the existing button icon only while pending", () => {
   for (const state of ["idle", "pending", "ok", "error", "unavailable"]) {
     const html = render({ state });

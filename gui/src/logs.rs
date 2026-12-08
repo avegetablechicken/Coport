@@ -228,9 +228,32 @@ impl LogFeed {
             .rposition(|e| e.event == "server_started")
             .map_or(0, |i| i + 1);
         let mut stats = Stats::default();
+        // The upstream status and reason of each route's latest failed probe.
+        let mut last_probe_failure: BTreeMap<Route, (Option<Value>, Option<Value>)> =
+            BTreeMap::new();
         for e in s.entries.range(start..) {
             match e.event.as_str() {
                 "current_route" | "route_unavailable" => stats.routes.push(e.clone()),
+                "proxy_probe" => {
+                    if let Some(endpoint) = e.get("proxy_endpoint") {
+                        let route = (
+                            endpoint.to_owned(),
+                            e.get("origin").unwrap_or_default().to_owned(),
+                            e.get("transport").unwrap_or_default().to_owned(),
+                        );
+                        if e.get("probe_success") == Some("false") {
+                            let status = e
+                                .fields
+                                .get("upstream_status")
+                                .filter(|v| !v.is_null())
+                                .cloned();
+                            let reason = e.fields.get("reason").filter(|v| !v.is_null()).cloned();
+                            last_probe_failure.insert(route, (status, reason));
+                        } else if e.get("probe_success") == Some("true") {
+                            last_probe_failure.remove(&route);
+                        }
+                    }
+                }
                 "route_health" => {
                     if let Some(endpoint) = e.get("proxy_endpoint") {
                         let route = (
@@ -238,7 +261,19 @@ impl LogFeed {
                             e.get("origin").unwrap_or_default().to_owned(),
                             e.get("transport").unwrap_or_default().to_owned(),
                         );
-                        stats.route_health.insert(route, e.clone());
+                        let mut entry = e.clone();
+                        // Backfill failure details from the matching probe for older logs
+                        // whose `route_health` events did not record them directly.
+                        if let (Some("false"), Some((status, reason))) =
+                            (entry.get("available"), last_probe_failure.get(&route))
+                        {
+                            for (key, value) in [("upstream_status", status), ("reason", reason)] {
+                                if let Some(value) = value {
+                                    entry.fields.entry(key).or_insert_with(|| value.clone());
+                                }
+                            }
+                        }
+                        stats.route_health.insert(route, entry);
                     }
                 }
                 _ => {}
@@ -388,12 +423,15 @@ fn file_identity(meta: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
+/// A route: proxy endpoint, destination origin and transport.
+pub type Route = (String, String, String);
+
 #[derive(Default)]
 pub struct Stats {
     pub routes: Vec<Entry>,
     /// The latest health of each route since the server started, by proxy
     /// endpoint, destination origin and transport, as the daemon tracks it.
-    pub route_health: BTreeMap<(String, String, String), Entry>,
+    pub route_health: BTreeMap<Route, Entry>,
 }
 
 #[cfg(test)]
@@ -527,6 +565,50 @@ mod tests {
                 Some("unavailable")
             );
         }
+    }
+
+    #[test]
+    fn route_health_backfills_status_and_reason_from_matching_probe() {
+        let feed = LogFeed {
+            store: Arc::new(Mutex::new(Store::default())),
+        };
+        let events = [
+            serde_json::json!({"event":"server_started"}),
+            serde_json::json!({
+                "event": "proxy_probe",
+                "proxy_endpoint": "http://127.0.0.1:8080",
+                "origin": "https://a.example/",
+                "transport": "http",
+                "probe_success": "false",
+                "upstream_status": 407,
+                "reason": "proxy_authentication",
+            }),
+            serde_json::json!({
+                "event": "route_health",
+                "proxy_endpoint": "http://127.0.0.1:8080",
+                "origin": "https://a.example/",
+                "transport": "http",
+                "available": "false",
+                "health": "unavailable",
+            }),
+        ];
+        let mut lines = events
+            .iter()
+            .map(|e| format!("{e}\n"))
+            .collect::<String>()
+            .into_bytes();
+        assert!(feed.ingest(&mut lines));
+        let key = (
+            "http://127.0.0.1:8080".to_owned(),
+            "https://a.example/".to_owned(),
+            "http".to_owned(),
+        );
+        let entry = &feed.stats().route_health[&key];
+        assert_eq!(
+            entry.fields.get("upstream_status"),
+            Some(&serde_json::json!(407))
+        );
+        assert_eq!(entry.get("reason"), Some("proxy_authentication"));
     }
 
     #[test]
