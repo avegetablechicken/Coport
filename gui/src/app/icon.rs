@@ -5,8 +5,8 @@
 //! the lens turns half a circle when a model call reaches its upstream. The
 //! badge's beams always shine while it is lit, the menu bar glyph's only during
 //! a turn. The badge is set at dusk, a clay sky over a teal sea, after Claude
-//! and Codex. When an upstream refuses a request, a red alarm flashes
-//! behind the glyph, or over the badge's sky.
+//! and Codex. When an upstream refuses a request, the menu bar glyph's lamp
+//! flares red into a wide translucent glow, and the badge's sky turns red.
 
 #[cfg(target_os = "macos")]
 use coport::routing::Service;
@@ -35,8 +35,11 @@ const WHITE: Rgba = [1.0, 1.0, 1.0, 1.0];
 const GREEN: Rgba = [0.20, 0.78, 0.42, 1.0];
 const GREY: Rgba = [0.62, 0.64, 0.68, 1.0];
 const RED: Rgba = [0.94, 0.30, 0.30, 1.0];
-/// The alarm's background, the system's red.
+/// The alarm's light, the system's red.
 const ALARM: Rgba = [1.0, 0.231, 0.188, 1.0];
+/// The lamp itself while the alarm flares, a lighter red so it reads as lit.
+#[cfg(target_os = "macos")]
+const LAMP: Rgba = [1.0, 0.42, 0.36, 1.0];
 
 /// The water line: two sine periods across the bottom, thinning to its ends.
 const WAVE: Wave = Wave {
@@ -106,24 +109,38 @@ pub fn beacon(size: u32, turn: Turn, service: Service, dark: bool) -> Vec<u8> {
     glyph(size, Status::Running, turn, ink, rgb(accent(service)))
 }
 
-/// A frame of the alarm for the macOS menu bar: a red rounded square at
-/// `level` behind the lit lighthouse, whose ink turns white with it. At 0 it is
-/// the template in the bar's ink, so it starts and ends without a jump.
+/// A frame of the alarm for the macOS menu bar: the lit lighthouse in the
+/// bar's ink, its lamp flaring red at `level` into a glow, two broad soft beams
+/// and a wide haze, all translucent over the bar and fading out before the
+/// image's edge. At 0 it is the template in the bar's ink, so it starts and
+/// ends without a jump.
 #[cfg(target_os = "macos")]
 pub fn alarm(size: u32, level: f32, dark: bool) -> Vec<u8> {
-    let bar = if dark {
+    let ink = if dark {
         [1.0, 1.0, 1.0, 1.0]
     } else {
         [0.0, 0.0, 0.0, 0.85]
     };
     let level = level.clamp(0.0, 1.0);
-    let ink = mix(bar, WHITE, level);
+    let edge = |v: f32| smoothstep(0.0, 0.14, v) * smoothstep(0.0, 0.14, 1.0 - v);
     raster(size, |x, y| {
-        let mut px = [0.0; 4];
-        let back = coverage(rounded_rect_sdf(x, y, 0.5, 0.5, 0.5, 0.5, 0.2));
-        over(&mut px, ALARM, back * level);
         let (gx, gy) = glyph_space(x, y);
+        let (dx, dy) = (gx - LANTERN.0, gy - LANTERN.1);
+        let r = (dx * dx + (dy * 1.1).powi(2)).sqrt();
+        let glow = 0.80 * (-(r / 0.17).powi(2)).exp();
+        let haze = 0.30 * (1.0 - smoothstep(0.10, 0.80, r));
+        // Beams widen from the lamp's sides and soften across and along them.
+        let across = dy.abs().atan2(dx.abs());
+        let beams = 0.55
+            * (1.0 - smoothstep(0.20, 0.50, across))
+            * smoothstep(0.07, 0.14, r)
+            * (1.0 - smoothstep(0.30, 0.85, r));
+        // Lights add up like screens, never past opaque.
+        let light = 1.0 - (1.0 - glow) * (1.0 - haze) * (1.0 - beams);
+        let mut px = [0.0; 4];
+        over(&mut px, ALARM, light * edge(x) * edge(y) * level);
         over(&mut px, ink, coverage(tower_sdf(gx, gy, true)));
+        over(&mut px, LAMP, coverage(lantern_sdf(gx, gy)) * level);
         px
     })
 }
@@ -881,23 +898,34 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn menu_bar_alarm_flashes_red_behind_a_white_lighthouse() {
+    fn menu_bar_alarm_flares_translucent_red_from_the_lamp() {
         for dark in [false, true] {
             // At rest it is the lit template in the bar's ink.
             let rest = alarm(44, 0.0, dark);
             assert_eq!(rest, beacon(44, Turn::REST, Service::Claude, dark));
             let full = alarm(44, 1.0, dark);
-            // A corner inside the rounding is red, the lantern white.
             let at = |x: usize, y: usize| &full[(y * 44 + x) * 4..][..4];
-            let corner = at(8, 3);
+            // The lamp itself turns solid red.
+            let lamp = at(22, 15);
+            assert!(lamp[3] == 255 && lamp[0] > 240 && lamp[1] < 140, "{lamp:?}");
+            // A beam reaches far to the side, red but see-through.
+            let beam = at(6, 15);
             assert!(
-                corner[3] == 255 && corner[0] > 240 && corner[1] < 80,
-                "{corner:?}"
+                (60..230).contains(&beam[3]) && beam[0] > 240 && beam[1] < 90,
+                "{beam:?}"
             );
-            let lantern = at(22, 15);
-            assert!(lantern.iter().all(|&c| c > 245), "{lantern:?}");
-            // The very corner stays clear, rounded off.
-            assert_eq!(at(0, 0)[3], 0);
+            // Off the tower nothing is opaque, and the light fades out by the edges.
+            let solid_light = full
+                .chunks(4)
+                .zip(rest.chunks(4))
+                .filter(|(_, r)| r[3] == 0)
+                .map(|(px, _)| px[3])
+                .max()
+                .unwrap();
+            assert!(solid_light < 230, "{solid_light}");
+            for (x, y) in [(0, 0), (22, 0), (0, 15), (43, 43)] {
+                assert!(at(x, y)[3] <= 2, "({x}, {y}): {:?}", at(x, y));
+            }
             assert!(alpha(&alarm(44, 0.5, dark)) < alpha(&full));
         }
     }

@@ -4,7 +4,7 @@
 //! click on GNOME) only offers the essentials. The lighthouse's lens turns
 //! half a circle when a model call reaches its upstream, its light in the
 //! app's color on the macOS menu bar. When an upstream refuses a request with
-//! a client error other than rate limiting, a red alarm flashes behind it.
+//! a client error other than rate limiting, its lamp pulses a red alarm.
 
 use crate::{
     AppState,
@@ -32,10 +32,10 @@ use tauri::{
 const TURN: Duration = Duration::from_millis(2200);
 const FRAMES: u32 = 66;
 
-/// How long one flash of the alarm takes, how many frames it shows, and how
-/// many flashes the latest refusal plays.
-const FLASH: Duration = Duration::from_millis(900);
-const FLASH_FRAMES: u32 = 27;
+/// How long one pulse of the alarm takes, how many frames it shows, and how
+/// many pulses the latest refusal plays.
+const FLASH: Duration = Duration::from_millis(1000);
+const FLASH_FRAMES: u32 = 30;
 const FLASHES: u32 = 4;
 
 /// What the tray currently shows, so updates only touch what changed.
@@ -492,15 +492,15 @@ fn flash(app: &AppHandle) {
     }
 }
 
-/// How red the alarm is at `progress` through a flash: quickly on, held, then
-/// off before the next.
+/// How red the alarm is at `progress` through a pulse: it flares up quickly,
+/// then fades out slowly, gone just before the next.
 fn flash_level(progress: f32) -> f32 {
     let p = progress.clamp(0.0, 1.0);
     let step = |e0: f32, e1: f32| {
         let t = ((p - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    step(0.0, 0.15) * (1.0 - step(0.55, 0.8))
+    step(0.0, 0.16) * (1.0 - step(0.28, 0.98))
 }
 
 /// Shows a frame of the alarm while the proxy still runs, or with `None` the
@@ -923,14 +923,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_alarm_flash_comes_on_holds_and_goes_off() {
+    fn an_alarm_pulse_flares_quickly_and_fades_slowly() {
         assert_eq!(flash_level(0.0), 0.0);
         assert_eq!(flash_level(1.0), 0.0);
         assert!(flash_level(0.1) > 0.5);
-        for p in [0.15, 0.3, 0.55] {
+        for p in [0.16, 0.2, 0.28] {
             assert_eq!(flash_level(p), 1.0);
         }
-        assert_eq!(flash_level(0.8), 0.0);
+        // Still glowing well after its peak, fading with no sudden drop.
+        let fade: Vec<_> = (28..=98).map(|i| flash_level(i as f32 / 100.0)).collect();
+        assert!(fade.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.05));
+        assert!((0.2..0.8).contains(&flash_level(0.6)));
+        assert!(flash_level(0.98) < 0.01);
     }
 
     #[test]
