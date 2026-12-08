@@ -376,6 +376,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_range_cancels_the_old_peer_read_and_publishes_the_new_range_first() {
+        use crate::data_api::{ReaderServices, Summary};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), CONFIG).unwrap();
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        let log = dir.path().join("logs/proxy.log");
+        std::fs::write(&log, "").unwrap();
+        crate::data_api::prepare_identity(dir.path()).unwrap();
+        let mut summary = crate::data_api::read_summary(dir.path(), ReaderServices::ALL).unwrap();
+        summary.node_id = uuid::Uuid::new_v4().to_string();
+        let selected = |minutes| {
+            let mut partial = summary.clone();
+            partial.schema_version = 4;
+            partial.groups.clear();
+            partial
+                .windows
+                .retain(|w| w.minutes == minutes && w.scope == TrafficScope::Model);
+            partial
+                .previous_windows
+                .retain(|w| w.minutes == minutes && w.scope == TrafficScope::Model);
+            partial.validate().unwrap();
+            partial
+        };
+        let source: Source = serde_json::from_value(json!({
+            "name": "Peer", "deviceId": "peer", "transport": "ssh", "url": "",
+            "sshConnection": { "name": "Peer", "host": "test", "binary": "" }
+        }))
+        .unwrap();
+        let inputs = Arc::new(
+            Inputs::take(
+                dir.path().to_owned(),
+                Some(Config::parse(CONFIG).unwrap()),
+                log,
+                vec![source],
+                None,
+            )
+            .await,
+        );
+        let (reads, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let summaries = data_client::Summaries::Scripted(Arc::new(move |_, selection| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Summary, String>>();
+            reads.send((selection.unwrap(), tx)).unwrap();
+            rx
+        }));
+        let peers = Arc::new(Peers {
+            cache: tokio::sync::Mutex::new(MergeCache::reading(summaries)),
+            ..Default::default()
+        });
+        let (frames, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let start = |minutes| {
+            let (inputs, peers, frames) = (inputs.clone(), peers.clone(), frames.clone());
+            tokio::spawn(async move {
+                inputs
+                    .merged(&peers, minutes, TrafficScope::Model, true, |views| {
+                        frames.send(views).map_err(|_| "Test closed".to_owned())
+                    })
+                    .await
+            })
+        };
+        async fn wait_frame(
+            minutes: u64,
+            updates: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<Merged>>,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(views) = updates.recv().await {
+                    if views.iter().any(|view| {
+                        view.minutes == minutes
+                            && view.local.is_some()
+                            && serde_json::to_value(view).unwrap()["sources"][0]["included"] == true
+                    }) {
+                        return;
+                    }
+                }
+                panic!("No selected traffic frame");
+            })
+            .await
+            .expect("Selected traffic must not wait for complete history");
+        }
+        let first = start(1440);
+        let (selection, old) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selection, (1440, TrafficScope::Model));
+        old.send(Ok(selected(1440))).unwrap();
+        wait_frame(1440, &mut updates).await;
+        // Leave the first read's complete-history response pending.
+        let next = start(360);
+        let (selection, current) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selection, (360, TrafficScope::Model));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap()
+                .err()
+                .as_deref(),
+            Some("Traffic request superseded")
+        );
+        tokio::time::timeout(Duration::from_secs(5), old.closed())
+            .await
+            .expect("The old peer reader must be cancelled");
+        current.send(Ok(selected(360))).unwrap();
+        wait_frame(360, &mut updates).await;
+        assert!(!next.is_finished());
+        current.send(Ok(summary)).unwrap();
+        drop(current);
+        let views = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            views
+                .iter()
+                .any(|view| view.minutes == 360 && view.traffic.is_some())
+        );
+    }
+
+    #[tokio::test]
     async fn a_read_takes_the_choices_and_node_id_of_its_state_directory() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::parse(CONFIG).unwrap();

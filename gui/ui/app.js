@@ -592,9 +592,18 @@ document.addEventListener("change", async (event) => {
     } else { setTrafficMinutes(Number(event.target.value)); }
     const cards = deviceList.loadCards();
     const shown = deviceList.select();
-    // A remote refresh delivers every range when it completes. A cache read now
-    // would supersede it and show peers as not refreshed, so wait for it instead.
-    if (deviceList.loading && deviceList.remote) { if (!shown) deviceList.merged = null; render(); await cards; return; }
+    if (deviceList.loading && deviceList.remote) {
+      const pending = !shown || deviceList.merged.sources.some(source =>
+        source.error === "TRAFFIC_UPDATING" || source.exclusion === "not_refreshed");
+      if (!shown) deviceList.merged = null;
+      // Keep available peer data visible. If this range is missing, prioritize
+      // it now: the backend cancels the old refresh, including its SSH readers.
+      // Waiting for that refresh would put this selection behind 30-day history.
+      const selected = `${ui.deviceTrafficMinutes || 30}:${trafficViews.scope || "model"}`;
+      const loading = pending && deviceList.remoteSelection !== selected
+        ? deviceList.loadMerged(true, true) : null;
+      render(); await Promise.all([loading, cards]); return;
+    }
     if (shown && deviceList.frameFresh(deviceList.merged)) { render(); await cards; return; }
     // A cached frame shows at once while a read completes it with this device.
     const loading = deviceList.loadMerged(true); render(); await Promise.all([loading, cards]);

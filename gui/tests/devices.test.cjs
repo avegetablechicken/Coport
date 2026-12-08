@@ -388,7 +388,7 @@ test('This Device renders the shared local view before remote statistics arrive'
   assert.match(h.devicesPage(), /local:model:17:1/);
 });
 
-test('switching range during a remote refresh waits for it instead of reading the cache', async () => {
+test('switching from one day to six hours prioritizes missing traffic during a remote refresh', async () => {
   const pending = [];
   const local = [];
   const h = harness((command, args) => {
@@ -400,33 +400,42 @@ test('switching range during a remote refresh waits for it instead of reading th
   h.deviceList.loadMerged = h.loadMerged;
   h.deviceTrafficContent = (traffic, scope, key) => `${key}:${scope}:${traffic.requests}`;
   h.deviceList.devices = [{ id: 'ms', name: 'MS', ssh: { host: 'MS' } }];
-  h.ui.deviceTrafficMinutes = 30; h.trafficViews.scope = 'model'; h.deviceList.request = 0;
+  h.ui.deviceTrafficMinutes = 1440; h.trafficViews.scope = 'model'; h.deviceList.request = 0;
   const view = minutes => ({ minutes, scope: 'model', local: { requests: minutes }, traffic: { requests: minutes }, sources: [{ name: 'MS', included: true, traffic: { requests: minutes } }] });
   const refresh = h.deviceList.loadMerged(true, true);
-  pending[0].args.onUpdate.onmessage([view(30)]);
+  pending[0].args.onUpdate.onmessage([view(1440)]);
   // The range control as the panel handles its change.
   const handler = (event) => h.listeners.change({ target: Object.assign(scripts.element(event.target.id), event.target) });
-  const switching = handler({ target: { id: 'devices-traffic-range', value: '10080' } });
+  const switching = handler({ target: { id: 'devices-traffic-range', value: '360' } });
   await Promise.resolve();
-  assert.equal(pending.length, 1, 'A cache read must not supersede the remote refresh');
-  await switching;
+  assert.equal(pending.length, 2, 'The new selection must not wait for the old history scan');
+  assert.equal(pending[1].args.refreshRemote, true);
+  assert.equal(pending[1].args.minutes, 360);
   assert.equal(h.deviceList.merged, null);
   // This device is read locally at once; only the peer waits for the refresh.
-  assert.equal(JSON.stringify(local), JSON.stringify([{ minutes: 10080, scope: 'model' }]));
+  await h.deviceList.loadCards();
+  assert.equal(JSON.stringify(local), JSON.stringify([{ minutes: 360, scope: 'model' }]));
   assert.match(h.devicesPage(), /local:model:7/);
   assert.match(h.devicesPage(), /MS[\s\S]*Loading traffic…/);
   assert.doesNotMatch(h.devicesPage(), /Not refreshed/);
-  pending[0].resolve([view(30), view(10080)]);
+  pending[1].args.onUpdate.onmessage([view(360)]);
+  assert.match(h.devicesPage(), /device\/ms:model:360/);
+  assert.equal(h.deviceList.loading, true, 'The first frame is visible before background history finishes');
+  pending[1].resolve([view(1440), view(360)]);
+  await switching;
+  // An old stream and its final result cannot replace the newer selection.
+  pending[0].args.onUpdate.onmessage([view(1440)]);
+  pending[0].resolve([view(1440)]);
   await refresh;
-  assert.equal(h.deviceList.merged.minutes, 10080);
-  assert.match(h.devicesPage(), /device\/ms:model:10080/);
-  // Without a remote refresh in flight, a missing range is read from the cache.
-  const cacheRead = handler({ target: { id: 'devices-traffic-range', value: '360' } });
-  assert.equal(pending.length, 2);
-  assert.equal(pending[1].args.refreshRemote, false);
-  pending[1].resolve([view(360)]);
-  await cacheRead;
   assert.equal(h.deviceList.merged.minutes, 360);
+  assert.match(h.devicesPage(), /device\/ms:model:360/);
+  // Without a remote refresh in flight, a missing range is read from the cache.
+  const cacheRead = handler({ target: { id: 'devices-traffic-range', value: '720' } });
+  assert.equal(pending.length, 3);
+  assert.equal(pending[2].args.refreshRemote, false);
+  pending[2].resolve([view(720)]);
+  await cacheRead;
+  assert.equal(h.deviceList.merged.minutes, 720);
 });
 
 function devicesHarness(invoke) {
@@ -441,6 +450,64 @@ function devicesHarness(invoke) {
   h.ui.deviceTrafficMinutes = 30; h.trafficViews.scope = 'model'; h.deviceList.request = 0;
   return h;
 }
+
+test('switching to cached peer traffic keeps the background refresh and shows the cache immediately', async () => {
+  const pending = [];
+  const h = devicesHarness((command, args) => command === 'get_merged_data'
+    ? new Promise(resolve => pending.push({ args, resolve })) : Promise.resolve([]));
+  const view = minutes => ({ minutes, scope: 'model', local: { requests: 1 }, traffic: { requests: 4 },
+    sources: [{ name: 'MS', included: true, traffic: { requests: 3 } }] });
+  const cached = view(360);
+  h.deviceList.views['360:model'] = cached;
+  h.ui.deviceTrafficMinutes = 1440;
+  const refresh = h.deviceList.loadMerged(true, true);
+  await h.listeners.change({ target: Object.assign(scripts.element('devices-traffic-range'), { value: '360' }) });
+  assert.equal(pending.length, 1, 'Cached traffic must not open another SSH connection');
+  assert.equal(h.deviceList.merged, cached);
+  assert.match(h.devicesPage(), /device\/ms:model:3/);
+  assert.equal(h.deviceList.remoteSelection, '1440:model');
+  pending[0].resolve([view(1440), view(360)]);
+  await refresh;
+});
+
+test('rapid range and category changes prioritize the latest missing selection and ignore superseded requests', async () => {
+  const pending = [];
+  const h = devicesHarness((command, args) => command === 'get_merged_data'
+    ? new Promise((resolve, reject) => pending.push({ args, resolve, reject })) : Promise.resolve([]));
+  const change = (id, value) => h.listeners.change({ target: Object.assign(scripts.element(id), { value }) });
+  const view = (minutes, scope, error) => ({ minutes, scope, local: { requests: 1 }, traffic: { requests: 4 },
+    sources: [{ name: 'MS', ...(error ? { error } : { included: true, traffic: { requests: 3 } }) }] });
+  h.ui.deviceTrafficMinutes = 1440;
+  const original = h.deviceList.loadMerged(true, true);
+  const sixHours = change('devices-traffic-range', '360');
+  assert.equal(pending.length, 2);
+  // Re-selecting the range already being fetched must not restart it.
+  await change('devices-traffic-range', '360');
+  assert.equal(pending.length, 2);
+  pending[1].args.onUpdate.onmessage([view(360, 'model', 'TRAFFIC_UPDATING')]);
+  const twelveHours = change('devices-traffic-range', '720');
+  const back = change('devices-traffic-range', '360');
+  assert.equal(pending.length, 4, 'A placeholder from an abandoned read is not cached traffic');
+  const all = change('devices-traffic-scope', 'all');
+  assert.equal(pending.length, 5);
+  assert.equal(pending[4].args.minutes, 360);
+  assert.equal(pending[4].args.scope, 'all');
+  for (const request of pending.slice(0, -1)) {
+    request.args.onUpdate.onmessage([view(360, 'all')]);
+    request.reject('Traffic request superseded');
+  }
+  await Promise.all([original, sixHours, twelveHours, back]);
+  assert.equal(h.deviceList.loading, true);
+  assert.equal(h.deviceList.remoteSelection, '360:all');
+  assert.equal(h.deviceList.error, '');
+  assert.equal(h.deviceList.views['360:all'], undefined);
+  pending[4].args.onUpdate.onmessage([view(360, 'all')]);
+  assert.match(h.devicesPage(), /device\/ms:all:3/);
+  pending[4].resolve([view(360, 'all')]);
+  await all;
+  assert.equal(h.deviceList.loading, false);
+  assert.equal(h.deviceList.remoteSelection, null);
+});
 
 test('cache reads keep peer states steady and Refresh stays available', async () => {
   const pending = [];
@@ -483,7 +550,7 @@ test('waiting for a range keeps peer errors, statuses and queued work intact', a
   pending[0].args.onUpdate.onmessage([{ minutes: 30, scope: 'model', local: { requests: 1 }, traffic: { requests: 1 }, sources: [{ name: 'MS', included: false, error: 'Permission denied' }] }]);
   // The range control as the panel handles its change.
   const handler = (event) => h.listeners.change({ target: Object.assign(scripts.element(event.target.id), event.target) });
-  await handler({ target: { id: 'devices-traffic-range', value: '10080' } });
+  const switching = handler({ target: { id: 'devices-traffic-range', value: '10080' } });
   assert.equal(h.deviceList.merged, null);
   assert.match(h.devicesPage(), /MS: Permission denied|Permission denied/);
   assert.match(h.devicesPage(), /Traffic unavailable/);
@@ -493,7 +560,9 @@ test('waiting for a range keeps peer errors, statuses and queued work intact', a
   await h.action('device-new');
   h.fields['device-host'].value = 'MS';
   await h.action('device-save');
-  assert.equal(calls.filter(([command]) => command === 'get_merged_data').length, 1);
+  assert.equal(calls.filter(([command]) => command === 'get_merged_data').length, 2);
+  pending[1].resolve([]);
+  await switching;
   pending[0].resolve([]);
   await refresh;
 });

@@ -27,6 +27,8 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
     loading: false,
     /// Whether the read in flight reads the peers again.
     remote: false,
+    /// The range/category the active remote refresh is prioritizing.
+    remoteSelection: null,
     request: 0,
     error: "",
     updating: false,
@@ -71,6 +73,7 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
     let completed = false, completeSelected = false;
     const requestedDevices = list.devices ? list.devices.map(d => ({ id: d.id, name: d.name })) : [];
     const requestedKey = `${minutes() || 30}:${trafficViews.scope || "model"}`;
+    list.remoteSelection = refreshRemote ? requestedKey : null;
     try {
       const onUpdate = new Channel();
       onUpdate.onmessage = data => {
@@ -116,6 +119,7 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
       completed = true;
       if (request === list.request) {
         list.loading = list.remote = false;
+        list.remoteSelection = null;
         if (page() === "devices" || page() === "settings") render();
         if (list.recoveryPending) list.refreshRecovered();
         if (completeSelected) list.loadMerged(true);
