@@ -154,3 +154,16 @@ test('another query ends the loading of an older page it replaces', async () => 
   await Promise.all([more, query]);
   assert.equal(log.loadingMore, false);
 });
+
+test('only a new query restarts the list, not a live update or an older page', async () => {
+  let restarts = 0;
+  const log = createActivityPager({ invoke: async () => ({ rows: [], next: null }), show: (update) => update(), failed() {}, now: () => 0, restart: () => { restarts += 1; } });
+  log.resolveRange();
+  await log.load('live');
+  log.next = 'cursor';
+  await log.load('more');
+  assert.equal(restarts, 0);
+  log.filter = 'errors';
+  await log.load();
+  assert.equal(restarts, 1);
+});

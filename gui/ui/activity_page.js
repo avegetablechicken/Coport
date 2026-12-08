@@ -164,6 +164,8 @@ function renderActivityList() {
   if (!filters) return;
   renderActivityRange();
   renderActivitySide();
+  // Details close once their record leaves the list, as a rolling range moves past it.
+  for (const seq of ui.expanded) if (!activityLog.rows.some((e) => e.seq === seq)) ui.expanded.delete(seq);
   filters.innerHTML = [
     ["requests", "Requests"],
     ["models", "Models"],

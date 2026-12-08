@@ -60,6 +60,7 @@ const activityLog = createActivityPager({
   },
   failed: (error) => toast(String(error)),
   now: currentMinute,
+  restart: () => ui.expanded.clear(),
 });
 const deviceForm = createDeviceForm();
 const deviceList = createDeviceList({
@@ -301,6 +302,7 @@ async function act(action, el) {
   switch (action) {
     case "page": {
       const page = ui.page = el.dataset.page;
+      ui.expanded.clear();
       // The shown page stays while the next one reads what it shows first, so
       // the change happens in one motion. A later change supersedes this one
       // and does its own reads.
@@ -440,9 +442,11 @@ async function act(action, el) {
       break;
     }
     case "expand": {
+      // One record's details at a time: opening another closes the last.
       const seq = Number(el.dataset.seq);
-      if (ui.expanded.has(seq)) ui.expanded.delete(seq);
-      else ui.expanded.add(seq);
+      const open = ui.expanded.has(seq);
+      ui.expanded.clear();
+      if (!open) ui.expanded.add(seq);
       renderActivityList();
       break;
     }
@@ -781,6 +785,7 @@ listen("panel-shown", async ({ payload } = {}) => {
   panelHiddenAt = null;
   if (returnHome) {
     ui.page = "main";
+    ui.expanded.clear();
     menus.close();
     render();
     $("content").scrollTop = 0;

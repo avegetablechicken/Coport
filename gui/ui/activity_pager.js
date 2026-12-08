@@ -5,8 +5,9 @@
 /// wins over a slower older one. `show(update, live)` applies `update` and
 /// redraws the list; a `live` update keeps the rows in view where they are.
 /// `failed(error)` reports an older page that could not be read. `now()` is
-/// the current minute.
-function createActivityPager({ invoke, show, failed, now }) {
+/// the current minute. `restart()`, if given, is told when a new query
+/// starts to replace the list, so expanded details can close.
+function createActivityPager({ invoke, show, failed, now, restart = () => {} }) {
   const { createLatest } = typeof module !== "undefined" ? require("./latest.js") : globalThis;
   const reads = createLatest();
   const HOUR = 60 * 60 * 1000;
@@ -75,7 +76,7 @@ function createActivityPager({ invoke, show, failed, now }) {
       // The latest older page's read ends its loading, whatever live read
       // follows. Another query replaces the pages that one was adding to.
       if (mode === "more") { log.loadingMore = true; moreRead = read; }
-      else if (mode !== "live") { log.loadingMore = false; moreRead = null; }
+      else if (mode !== "live") { log.loadingMore = false; moreRead = null; restart(); }
       let activity;
       try {
         activity = await invoke("get_activity", query);
