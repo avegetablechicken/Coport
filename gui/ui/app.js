@@ -604,8 +604,10 @@ document.addEventListener("change", async (event) => {
       // it now: the backend cancels the old refresh, including its SSH readers.
       // Waiting for that refresh would put this selection behind 30-day history.
       const selected = `${ui.deviceTrafficMinutes || 30}:${trafficViews.scope || "model"}`;
-      const loading = pending && deviceList.remoteSelection !== selected
-        ? deviceList.loadMerged(true, true) : null;
+      // Peers already shown get this device beside the refresh, so Merged Traffic
+      // never waits for it while their cards are shown.
+      const loading = !pending ? deviceList.completeShown()
+        : deviceList.remoteSelection !== selected ? deviceList.loadMerged(true, true) : null;
       render(); await Promise.all([loading, cards]); return;
     }
     if (shown && deviceList.frameFresh(deviceList.merged)) { render(); await cards; return; }

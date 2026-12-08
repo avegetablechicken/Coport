@@ -470,6 +470,42 @@ test('switching to cached peer traffic keeps the background refresh and shows th
   await refresh;
 });
 
+test('a range left by the refresh shows Merged Traffic beside its peer cards without waiting for the refresh', async () => {
+  const pending = [];
+  const h = devicesHarness((command, args) => command === 'get_merged_data'
+    ? new Promise(resolve => pending.push({ args, resolve })) : Promise.resolve([]));
+  const peers = (minutes, requests) => ({ minutes, scope: 'model', traffic: { requests },
+    sources: [{ name: 'MS', included: true, traffic: { requests } }] });
+  const complete = (minutes, requests) => ({ ...peers(minutes, requests), local: { requests: 1 }, traffic: { requests: requests + 1 } });
+  // A finished refresh returns the ranges it was not reading without this device.
+  h.deviceList.views['360:model'] = peers(360, 3);
+  h.ui.deviceTrafficMinutes = 1440;
+  const refresh = h.deviceList.loadMerged(true, true);
+  const switching = h.listeners.change({ target: Object.assign(scripts.element('devices-traffic-range'), { value: '360' }) });
+  assert.equal(pending.length, 2);
+  assert.equal(pending[1].args.refreshRemote, false, 'Shown peers are completed from the cache, not read again');
+  assert.equal(pending[1].args.minutes, 360);
+  assert.equal(h.deviceList.remoteSelection, '1440:model', 'The refresh in flight is not superseded');
+  pending[1].args.onUpdate.onmessage([complete(360, 3)]);
+  assert.match(h.devicesPage(), /device\/ms:model:3/);
+  assert.match(h.mergedDataBlock(), /merged:model:4/);
+  assert.doesNotMatch(h.mergedDataBlock(), /Loading traffic…/);
+  pending[1].resolve([complete(360, 3)]);
+  await switching;
+  // The refresh's result for this range lacks this device again; the completed
+  // frame stays until the read that completes the new one answers.
+  pending[0].resolve([complete(1440, 8), peers(360, 5)]);
+  await refresh;
+  assert.equal(pending.length, 3);
+  assert.equal(pending[2].args.refreshRemote, false);
+  assert.match(h.mergedDataBlock(), /merged:model:4/);
+  assert.match(h.devicesPage(), /device\/ms:model:3/);
+  pending[2].args.onUpdate.onmessage([complete(360, 5)]);
+  assert.match(h.mergedDataBlock(), /merged:model:6/);
+  assert.match(h.devicesPage(), /device\/ms:model:5/);
+  pending[2].resolve([complete(360, 5)]);
+});
+
 test('rapid range and category changes prioritize the latest missing selection and ignore superseded requests', async () => {
   const pending = [];
   const h = devicesHarness((command, args) => command === 'get_merged_data'

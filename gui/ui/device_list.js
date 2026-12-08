@@ -29,6 +29,8 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
     remote: false,
     /// The range/category the active remote refresh is prioritizing.
     remoteSelection: null,
+    /// The range/category a read beside that refresh is completing with this device.
+    completing: null,
     request: 0,
     error: "",
     updating: false,
@@ -44,7 +46,11 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
   /// A Devices frame completed with this device's traffic, read within the
   /// Devices cadence; a Devices visit reads it again only after that.
   function frameFresh(frame) {
-    return !!(frame?.local || frame?.localError) && now() - (frame.loadedAt || 0) < DEVICE_FRAME_MS;
+    return hasThisDevice(frame) && now() - (frame.loadedAt || 0) < DEVICE_FRAME_MS;
+  }
+  /// Whether `frame` carries this device's read; only then is Merged Traffic shown.
+  function hasThisDevice(frame) {
+    return !!(frame?.local || frame?.localError);
   }
   const DEVICE_FRAME_MS = 30000;
 
@@ -98,15 +104,18 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
       if (Array.isArray(data)) {
         for (const view of data) view.loadedAt = now();
         relabel(data, requestedDevices, list.devices || []);
-        list.views = Object.fromEntries(data.map(view => [`${view.minutes}:${view.scope}`, view]));
+        const views = Object.fromEntries(data.map(view => [`${view.minutes}:${view.scope}`, view]));
+        // A range chosen during a refresh gets its peers from it, and this device from a read now.
+        const key = `${minutes() || 30}:${trafficViews.scope || "model"}`;
+        completeSelected = refreshRemote && key !== requestedKey && !hasThisDevice(views[key]);
+        // Until then its completed frame stays, so no peer card shows without Merged Traffic.
+        if (completeSelected && hasThisDevice(list.views?.[key])) views[key] = list.views[key];
+        list.views = views;
         list.select();
       } else { list.merged = data; }
       list.latest = list.merged || list.views?.["30:model"] || list.latest;
       if (refreshRemote) list.fetchedAt = now();
       list.error = ""; list.updating = false;
-      // A range chosen during a refresh gets its peers from it, and this device from a read now.
-      const key = `${minutes() || 30}:${trafficViews.scope || "model"}`;
-      completeSelected = refreshRemote && key !== requestedKey && !list.views?.[key]?.local;
     } catch (e) {
       if (request === list.request) {
         // A cache read retries on its own; a refresh needs the user to press Refresh again.
@@ -124,6 +133,42 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
         if (list.recoveryPending) list.refreshRecovered();
         if (completeSelected) list.loadMerged(true);
       }
+    }
+  }
+
+  /// A range chosen during a peer refresh shows its frame from the last
+  /// refresh: the peers it read, without this device. Complete that frame from
+  /// the same cached peers beside the refresh, which it neither supersedes nor
+  /// waits for; otherwise the peer cards would show without Merged Traffic until
+  /// every peer and all 30-day history were read.
+  async function completeShown() {
+    const range = minutes() || 30, scope = trafficViews.scope || "model";
+    const key = `${range}:${scope}`;
+    if (!list.views?.[key] || hasThisDevice(list.views[key]) || list.completing === key) return;
+    list.completing = key;
+    const request = list.request;
+    const requestedDevices = list.devices.map(d => ({ id: d.id, name: d.name }));
+    // Only a frame still without this device takes it; a newer read's frame stays.
+    const take = data => {
+      if (request !== list.request || hasThisDevice(list.views?.[key])) return;
+      const view = data.find(view => `${view.minutes}:${view.scope}` === key && hasThisDevice(view));
+      if (!view) return;
+      relabel([view], requestedDevices, list.devices || []);
+      view.loadedAt = now();
+      list.views[key] = view;
+      list.select();
+      list.latest = list.merged || list.latest;
+      if (page() === "devices" || page() === "settings") render();
+    };
+    try {
+      const onUpdate = new Channel();
+      onUpdate.onmessage = take;
+      const data = await invoke("get_merged_data", { minutes: range, scope, onUpdate, refreshRemote: false });
+      if (Array.isArray(data)) take(data);
+    } catch {
+      // The refresh completes this range itself once it finishes.
+    } finally {
+      if (list.completing === key) list.completing = null;
     }
   }
 
@@ -223,7 +268,9 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
       // This device's traffic in the frame is reused as briefly as every page reuses it.
       const missing = !list.frameFresh(list.views?.[`${minutes() || 30}:${trafficViews.scope || "model"}`]);
       list.startupRefreshDone = true;
-      await Promise.all([local, list.loadCards(), (remote || missing) && list.loadMerged(remote, remote)]);
+      // A range the refresh in flight is not reading gets this device beside it.
+      await Promise.all([local, list.loadCards(), remote ? list.loadMerged(true, true) : !missing ? null
+        : list.loading && list.remote ? list.completeShown() : list.loadMerged()]);
 
     } catch (error) { toast(String(error)); }
     finally {
@@ -343,7 +390,7 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
   }
 
   return Object.assign(list, {
-    frameFresh, select, loadMerged, loadDefinitions, checkSsh, loadCards, load, setForwarders,
+    frameFresh, select, loadMerged, completeShown, loadDefinitions, checkSsh, loadCards, load, setForwarders,
     refreshRecovered, capability, loadCapabilities, status, refresh, save, remove, forward,
   });
 }
