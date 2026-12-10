@@ -673,3 +673,685 @@ async fn a_decrypted_tunnel_closed_without_a_request_is_logged() {
     assert!(connect.get("account_id").is_none(), "{connect}");
     assert!(connect.get("provider").is_none(), "{connect}");
 }
+
+fn proxy_port_client_via(running: &Running, proxy_url: &str) -> reqwest::Client {
+    let ca = std::fs::read(
+        running
+            ._temp
+            .path()
+            .join("tls")
+            .join(crate::local_tls::PROXY_CA_FILE),
+    )
+    .unwrap();
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
+        .proxy(reqwest::Proxy::https(proxy_url).unwrap())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+fn proxy_url_with_userinfo(running: &Running, userinfo: &str) -> String {
+    let addr = running.url.trim_start_matches("http://");
+    format!("http://{userinfo}@{addr}")
+}
+
+#[tokio::test]
+async fn connect_probe_bootstraps_claude_refresh_and_never_overrides_known_routes() {
+    let mut mapped = fixture("http", "oauth_json").await;
+    let mut probe = fixture("http", "oauth_account").await;
+    let mut other = fixture("http", "oauth_json").await;
+    let mapped_url = format!("http://127.0.0.1:{}", mapped.addr.port());
+    let probe_url = format!("http://127.0.0.1:{}", probe.addr.port());
+    let other_url = format!("http://127.0.0.1:{}", other.addr.port());
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  pa: {mapped_url}\n  probe_it: {probe_url}\n  other: {other_url}\nclaude:\n  config_dirs: []\n  account_auth_file_only: false\n  routing:\n    account:\n      one@example.invalid: pa\n"
+    ))
+    .await;
+    trust(&running, &mapped, &mapped_url);
+    trust(&running, &probe, &probe_url);
+    trust(&running, &other, &other_url);
+
+    let plain = proxy_port_client(&running);
+    let body = r#"{"grant_type":"refresh_token","refresh_token":"brand-new-refresh","client_id":"client"}"#;
+    // Without probe userinfo, unknown refresh tokens stay rejected.
+    let denied = plain
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    assert!(probe.requests.try_recv().is_err());
+
+    // With standard proxy userinfo `probe=<name>` (no password), the unknown
+    // refresh bootstraps through `probe_it` and learns both tokens' account.
+    let probe_client = proxy_port_client_via(
+        &running,
+        &proxy_url_with_userinfo(&running, "probe=probe_it"),
+    );
+    let refreshed = probe_client
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), 200);
+    let text = refreshed.text().await.unwrap();
+    assert!(text.contains("learned-refresh"), "{text}");
+    let connect = probe.requests.recv().await.unwrap();
+    assert!(connect.starts_with("CONNECT platform.claude.com:443"));
+    let request = probe.requests.recv().await.unwrap();
+    assert!(request.starts_with("POST /v1/oauth/token "));
+    assert!(!request.to_ascii_lowercase().contains("proxy-authorization"));
+
+    // Subsequent usage and refresh on a plain tunnel (without probe) route via `pa`.
+    let usage = plain
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth("new-access")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(usage.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT api.anthropic.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/oauth/usage ")
+    );
+
+    // Even if a client sends a different `probe=other:` for a known credential,
+    // the configured account route `pa` wins and `other` is never contacted.
+    let wrong_probe =
+        proxy_port_client_via(&running, &proxy_url_with_userinfo(&running, "probe=other:"));
+    let next_refresh = wrong_probe
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"learned-refresh","client_id":"client"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next_refresh.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT platform.claude.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /v1/oauth/token ")
+    );
+    assert!(other.requests.try_recv().is_err());
+    assert!(probe.requests.try_recv().is_err());
+
+    running.server.logger.flush().unwrap();
+    let log = std::fs::read_to_string(running._temp.path().join("proxy.log")).unwrap();
+    assert!(log.contains("\"probe_proxy\":\"probe_it\""), "{log}");
+    assert!(
+        !log.contains("cHJvYmU9"),
+        "raw basic auth must not be logged"
+    );
+}
+
+#[tokio::test]
+async fn connect_probe_resolves_unknown_claude_access_token_then_routes_to_mapped_account() {
+    let mut mapped = fixture("http", "oauth_json").await;
+    let mut probe = fixture("http", "oauth_json").await;
+    let mapped_url = format!("http://127.0.0.1:{}", mapped.addr.port());
+    let probe_url = format!("http://127.0.0.1:{}", probe.addr.port());
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  pa: {mapped_url}\n  probe_it: {probe_url}\nclaude:\n  config_dirs: []\n  account_auth_file_only: false\n  routing:\n    account:\n      remote@example.invalid: pa\n"
+    ))
+    .await;
+    trust(&running, &mapped, &mapped_url);
+    trust(&running, &probe, &probe_url);
+
+    let probe_client = proxy_port_client_via(
+        &running,
+        &proxy_url_with_userinfo(&running, "probe=probe_it:"),
+    );
+    let response = probe_client
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth("unknown-claude-access")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // Profile lookup went through `probe_it`, actual usage went through `pa`.
+    assert!(
+        probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT api.anthropic.com:443")
+    );
+    assert!(
+        probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/oauth/profile ")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT api.anthropic.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/oauth/usage ")
+    );
+    assert!(probe.requests.try_recv().is_err());
+
+    // Subsequent request with the same token on a plain tunnel reuses the cached
+    // identity and routes directly through `pa` without probing again.
+    let plain = proxy_port_client(&running);
+    let second = plain
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth("unknown-claude-access")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT api.anthropic.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/oauth/usage ")
+    );
+    assert!(probe.requests.try_recv().is_err());
+
+    // An unknown access token whose profile resolves to an unmapped account
+    // must NOT be routed through the tunnel probe proxy.
+    let mut unmapped_probe = fixture("http", "oauth_json").await;
+    let unmapped_probe_url = format!("http://127.0.0.1:{}", unmapped_probe.addr.port());
+    let unmapped_running = super::running(&format!(
+        "connect_credential_routing: true\nproxies:\n  probe_it: {unmapped_probe_url}\nclaude:\n  config_dirs: []\n  account_auth_file_only: false\n  routing:\n    account:\n      someone-else@example.invalid: probe_it\n"
+    ))
+    .await;
+    trust(&unmapped_running, &unmapped_probe, &unmapped_probe_url);
+    let unmapped_client = proxy_port_client_via(
+        &unmapped_running,
+        &proxy_url_with_userinfo(&unmapped_running, "probe=probe_it"),
+    );
+    let rejected = unmapped_client
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth("unmapped-claude-access")
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 502);
+    // Only the profile lookup ran through `probe_it`; the usage call never left.
+    assert!(
+        unmapped_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT api.anthropic.com:443")
+    );
+    assert!(
+        unmapped_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /api/oauth/profile ")
+    );
+    assert!(unmapped_probe.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn connect_probe_bootstraps_codex_antigravity_and_grok_refreshes() {
+    let mut mapped = fixture("http", "oauth_json").await;
+    let mut codex_probe = fixture("http", "codex_oauth_account").await;
+    let mut agy_probe = fixture("http", "google_token").await;
+    let mut grok_probe = fixture("http", "grok").await;
+    let mapped_url = format!("http://127.0.0.1:{}", mapped.addr.port());
+    let codex_probe_url = format!("http://127.0.0.1:{}", codex_probe.addr.port());
+    let agy_probe_url = format!("http://127.0.0.1:{}", agy_probe.addr.port());
+    let grok_probe_url = format!("http://127.0.0.1:{}", grok_probe.addr.port());
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  pa: {mapped_url}\n  p_codex: {codex_probe_url}\n  p_agy: {agy_probe_url}\n  p_grok: {grok_probe_url}\ncodex:\n  homes: []\n  account_auth_file_only: false\n  routing:\n    account:\n      one@example.invalid: pa\nantigravity:\n  saved_login: false\n  account_auth_file_only: false\n  routing:\n    account:\n      remote@example.invalid: pa\ngrok:\n  homes: []\n  account_auth_file_only: false\n  routing:\n    account:\n      alice/team: pa\n"
+    ))
+    .await;
+    trust(&running, &mapped, &mapped_url);
+    trust(&running, &codex_probe, &codex_probe_url);
+    trust(&running, &agy_probe, &agy_probe_url);
+    trust(&running, &grok_probe, &grok_probe_url);
+
+    let plain = proxy_port_client(&running);
+
+    // 1. Codex unknown refresh bootstraps via `p_codex`, then learned token uses `pa`.
+    let codex_client = proxy_port_client_via(
+        &running,
+        &proxy_url_with_userinfo(&running, "probe=p_codex:"),
+    );
+    let resp = codex_client
+        .post("https://auth.openai.com/oauth/token")
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"codex-new"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    assert!(
+        codex_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT auth.openai.com:443")
+    );
+    assert!(
+        codex_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /oauth/token ")
+    );
+    let resp = plain
+        .post("https://auth.openai.com/oauth/token")
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"learned-refresh"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT auth.openai.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /oauth/token ")
+    );
+
+    // 2. Antigravity unknown refresh bootstraps via `p_agy`, then learned refresh uses `pa`.
+    let agy_client =
+        proxy_port_client_via(&running, &proxy_url_with_userinfo(&running, "probe=p_agy:"));
+    let agy_form = format!(
+        "client_id={}&grant_type=refresh_token&refresh_token=agy-new",
+        crate::antigravity::TEST_CLIENT_ID
+    );
+    let resp = agy_client
+        .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(agy_form.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    assert!(
+        agy_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT oauth2.googleapis.com:443")
+    );
+    assert!(
+        agy_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /token ")
+    );
+    let resp = plain
+        .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(agy_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT oauth2.googleapis.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /token ")
+    );
+
+    // Antigravity unknown access token: userinfo lookup goes through `p_agy`,
+    // actual Cloud Code request goes through `pa`, and a second plain request
+    // reuses the cached identity without probing again.
+    let resp = agy_client
+        .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+        .bearer_auth("unknown-agy-access")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        agy_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT www.googleapis.com:443")
+    );
+    assert!(
+        agy_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /oauth2/v2/userinfo ")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT daily-cloudcode-pa.googleapis.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /v1internal:loadCodeAssist ")
+    );
+    assert!(agy_probe.requests.try_recv().is_err());
+    let second = plain
+        .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+        .bearer_auth("unknown-agy-access")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT daily-cloudcode-pa.googleapis.com:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /v1internal:loadCodeAssist ")
+    );
+    assert!(agy_probe.requests.try_recv().is_err());
+
+    // 3. Grok unknown refresh bootstraps via `p_grok`, then learned token uses `pa`;
+    //    unknown Grok usage access tokens stay rejected even with `probe=p_grok`.
+    let grok_client = proxy_port_client_via(
+        &running,
+        &proxy_url_with_userinfo(&running, "probe=p_grok:"),
+    );
+    let denied_usage = grok_client
+        .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
+        .bearer_auth("unknown-grok-access")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_usage.status(), 403);
+    assert!(grok_probe.requests.try_recv().is_err());
+
+    let grok_form = format!(
+        "client_id={}&grant_type=refresh_token&refresh_token=grok-new",
+        crate::grok::CLIENT_ID
+    );
+    let resp = grok_client
+        .post("https://auth.x.ai/oauth2/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(grok_form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    assert!(
+        grok_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT auth.x.ai:443")
+    );
+    assert!(
+        grok_probe
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /oauth2/token ")
+    );
+    let resp = plain
+        .post("https://auth.x.ai/oauth2/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "client_id={}&grant_type=refresh_token&refresh_token=issued-refresh",
+            crate::grok::CLIENT_ID
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("CONNECT auth.x.ai:443")
+    );
+    assert!(
+        mapped
+            .requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /oauth2/token ")
+    );
+}
+
+#[tokio::test]
+async fn connect_probe_fails_closed_on_invalid_headers_and_respects_file_only() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut probe = fixture("http", "oauth_account").await;
+    let probe_url = format!("http://127.0.0.1:{}", probe.addr.port());
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"saved-access","refreshToken":"saved-refresh"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"acct-1","emailAddress":"one@example.invalid"}}"#,
+    )
+    .unwrap();
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  it: {probe_url}\nclaude:\n  config_dirs: [{}]\n  account_auth_file_only: true\n  routing:\n    account:\n      one@example.invalid: it\n",
+        serde_json::to_string(home.path()).unwrap()
+    ))
+    .await;
+    trust(&running, &probe, &probe_url);
+
+    let send_connect = |extra_headers: &str| {
+        let addr = running.url.trim_start_matches("http://").to_owned();
+        let request = format!(
+            "CONNECT platform.claude.com:443 HTTP/1.1\r\nHost: platform.claude.com:443\r\n{extra_headers}\r\n"
+        );
+        async move {
+            let mut socket = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            read_response_head(&mut socket).await
+        }
+    };
+
+    let cases = [
+        (
+            "Proxy-Authorization: Bearer secret-bearer\r\n".to_owned(),
+            "HTTP/1.1 400",
+        ),
+        (
+            "Proxy-Authorization: Basic !!!not-base64!!!\r\n".to_owned(),
+            "HTTP/1.1 400",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("nocolon")
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("probe=it:secret-password")
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            format!("Proxy-Authorization: Basic {}\r\n", STANDARD.encode("it:")),
+            "HTTP/1.1 400",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("probe=:")
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: Basic {}\r\nProxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("probe=it:"),
+                STANDARD.encode("probe=it:")
+            ),
+            "HTTP/1.1 400",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("probe=nonexistent-secret:")
+            ),
+            "HTTP/1.1 403",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                STANDARD.encode("probe=none:")
+            ),
+            "HTTP/1.1 200",
+        ),
+        (
+            format!(
+                "Proxy-Authorization: basic {}\r\n",
+                STANDARD.encode("probe=it:")
+            ),
+            "HTTP/1.1 200",
+        ),
+    ];
+    for (header, expected) in cases {
+        let head = send_connect(&header).await;
+        assert!(head.starts_with(expected), "{header:?} -> {head}");
+        assert!(!head.contains("secret-password"));
+        assert!(!head.contains("nonexistent-secret"));
+    }
+
+    // With `account_auth_file_only: true`, a valid `probe=it:` still cannot
+    // bootstrap unknown refresh tokens or access tokens.
+    let probe_client =
+        proxy_port_client_via(&running, &proxy_url_with_userinfo(&running, "probe=it:"));
+    let refresh = probe_client
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"unknown-refresh","client_id":"c"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), 403);
+    let access = probe_client
+        .get("https://api.anthropic.com/api/oauth/usage")
+        .bearer_auth("unknown-access")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(access.status(), 401);
+    assert!(probe.requests.try_recv().is_err());
+
+    running.server.logger.flush().unwrap();
+    let log = std::fs::read_to_string(running._temp.path().join("proxy.log")).unwrap();
+    for secret in ["secret-bearer", "secret-password", "nonexistent-secret"] {
+        assert!(!log.contains(secret), "secret {secret} leaked to log");
+    }
+}

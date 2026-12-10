@@ -255,6 +255,16 @@ impl Config {
         refresh_token: &str,
         learned: Option<&Identity>,
     ) -> Result<(Choice, Option<Identity>, bool)> {
+        self.resolve_refresh_with_probe(refresh_token, learned, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_refresh_with_probe(
+        &self,
+        refresh_token: &str,
+        learned: Option<&Identity>,
+        tunnel_probe: Option<&Choice>,
+    ) -> Result<(Choice, Option<Identity>, bool)> {
         let mut unavailable = false;
         let mut saved = Vec::new();
         let sources = self.codex.account_sources();
@@ -283,7 +293,7 @@ impl Config {
                 let proxy = self.account_choice(identity)?;
                 return Ok((proxy, Some(identity.clone()), self.account_mapped(identity)));
             }
-            if let Some(proxy) = self.codex.routing.account_default() {
+            if let Some(proxy) = tunnel_probe.or(self.codex.routing.account_default()) {
                 return Ok((proxy.clone(), None, false));
             }
         }

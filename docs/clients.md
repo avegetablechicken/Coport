@@ -277,6 +277,39 @@ seconds without a new request, after a locally generated error response, or when
 a response stream fails midway, so a truncated body is never taken as complete.
 Request logs include `client_connect` with the decrypted host.
 
+#### Per-tunnel probe proxy via proxy URL userinfo
+
+When `account_auth_file_only: false` is set and a client sends an unknown
+credential (such as a newly imported refresh token or an opaque Claude /
+Antigravity access token) through the proxy port without configuring a global
+`account_probe`, `account_fallback`, or `fallback`, the client may supply a
+per-tunnel probe exit using standard HTTP proxy Basic authentication in its
+proxy URL:
+
+```text
+http://probe=<proxy>@127.0.0.1:8787
+```
+
+`<proxy>` must name a configured entry in `proxies` (or `none`), with an empty
+password (clients encode `probe=<proxy>:` in `CONNECT` `Proxy-Authorization:
+Basic`). Coport enforces these boundaries:
+
+- **Never overrides known accounts**: saved logins, JWT-identified accounts,
+  learned refresh/access tokens, and cached profile lookups always use their
+  configured `routing.account` route, ignoring the tunnel's `probe=<proxy>`.
+- **Bootstrap and profile lookup only**: the tunnel probe exit is used only for
+  unknown token refreshes (Codex, Claude, Antigravity, Grok) and unknown
+  account lookups (Claude `/api/oauth/profile`, Antigravity
+  `/oauth2/v2/userinfo`). Once the upstream response identifies the account,
+  the actual API request and future renewals route strictly through
+  `routing.account` (unmapped accounts are still rejected).
+- **Respects `account_auth_file_only: true`**: when file-only mode is enabled,
+  unmatched credentials remain rejected even with a valid `probe=<proxy>`.
+- **Fails closed and strips headers**: invalid `Proxy-Authorization` values or
+  non-empty passwords return `400`, unknown proxy names return `403`, raw
+  header values are never logged, and `Proxy-Authorization` is never forwarded
+  upstream.
+
 Outbound HTTP and HTTPS proxies support Basic proxy authentication; SOCKS5
 supports optional username/password authentication and resolves destination
 hostnames remotely. HTTPS proxy certificates are verified using native system

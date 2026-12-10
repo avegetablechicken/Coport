@@ -17,6 +17,7 @@ impl Server {
         incoming: Request<Incoming>,
         url: Url,
         endpoint: Endpoint,
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         let settings = &self.config.grok;
@@ -117,8 +118,9 @@ impl Server {
         let refresh = endpoint == Endpoint::Token && token.is_some();
         let (choice, identity) = match &token {
             Some(token) => {
-                let (choice, identity, selector) =
-                    settings.route(token, refresh, &self.grok_routes).await?;
+                let (choice, identity, selector) = settings
+                    .route_with_probe(token, refresh, &self.grok_routes, probe)
+                    .await?;
                 log.field("credential_match", credential_match(selector.is_some()));
                 if let Some(selector) = selector {
                     log.field("account_label", selector);
@@ -128,7 +130,7 @@ impl Server {
             None => {
                 let (choice, label) = settings.issuer_route()?;
                 log.field("account_label", label);
-                (choice, None)
+                (choice.clone(), None)
             }
         };
         if let Some(account) = &identity {
@@ -141,7 +143,7 @@ impl Server {
             // A device sign-in's tokens name their account the same way.
             let route = TokenRoute {
                 url,
-                proxy: choice.clone(),
+                proxy: choice,
                 routes: self.grok_routes.clone(),
                 previous: identity,
                 sent: token.filter(|_| refresh),
@@ -154,7 +156,7 @@ impl Server {
         *request.body_mut() = Some(bytes.into());
         let response = self
             .send_via(
-                choice,
+                &choice,
                 request,
                 false,
                 Deadline::new(self.config.request_timeout_seconds),
@@ -298,10 +300,11 @@ impl Adapter for super::pipeline::Grok {
         server: &Server,
         incoming: Request<Incoming>,
         (url, endpoint): (Url, Endpoint),
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         server
-            .forward_grok_subscription(incoming, url, endpoint, log)
+            .forward_grok_subscription(incoming, url, endpoint, probe, log)
             .await
     }
 
@@ -309,7 +312,12 @@ impl Adapter for super::pipeline::Grok {
         false
     }
 
-    async fn account(_: &Server, _: &Parts, _: &Target) -> Result<std::convert::Infallible> {
+    async fn account(
+        _: &Server,
+        _: &Parts,
+        _: &Target,
+        _: Option<&Choice>,
+    ) -> Result<std::convert::Infallible> {
         unreachable!("every Grok Route is planned")
     }
 

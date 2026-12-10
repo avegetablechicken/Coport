@@ -47,6 +47,7 @@ impl Adapter for Codex {
         server: &Server,
         incoming: Request<Incoming>,
         (): (),
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         let (parts, bytes) = Server::token_refresh_body(incoming).await?;
@@ -55,7 +56,7 @@ impl Adapter for Codex {
         let learned = server.codex_refresh_routes.identity(&token);
         let (proxy, identity, configured) = server
             .config
-            .resolve_refresh(&token, learned.as_ref())
+            .resolve_refresh_with_probe(&token, learned.as_ref(), probe)
             .await?;
         // A learned or saved refresh token names its account; a probe has none.
         RouteRecord {
@@ -88,7 +89,12 @@ impl Adapter for Codex {
         true
     }
 
-    async fn account(server: &Server, parts: &Parts, target: &Target) -> Result<CodexRoute> {
+    async fn account(
+        server: &Server,
+        parts: &Parts,
+        target: &Target,
+        _: Option<&Choice>,
+    ) -> Result<CodexRoute> {
         let auth = header(parts, "authorization");
         let account = header(parts, "chatgpt-account-id");
         let path = target.rest().split('?').next().unwrap_or("");

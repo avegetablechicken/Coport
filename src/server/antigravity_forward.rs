@@ -61,6 +61,7 @@ impl Server {
     async fn forward_antigravity_refresh(
         &self,
         incoming: Request<Incoming>,
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         let (parts, bytes) = Server::token_refresh_body(incoming).await?;
@@ -80,7 +81,9 @@ impl Server {
             .ok_or(Error::new(400, "Token refresh requires a refresh_token."))?;
         let settings = &self.config.antigravity;
         let routes = &self.antigravity_refresh_routes;
-        let mut route = settings.resolve_refresh(&token, routes).await?;
+        let mut route = settings
+            .resolve_refresh_with_probe(&token, routes, probe)
+            .await?;
         if let Some(access) = route.probe_token.clone() {
             match self
                 .lookup_account::<super::pipeline::Antigravity>(&access, &route.proxy, log)
@@ -329,9 +332,12 @@ impl Adapter for super::pipeline::Antigravity {
         server: &Server,
         incoming: Request<Incoming>,
         (): (),
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
-        server.forward_antigravity_refresh(incoming, log).await
+        server
+            .forward_antigravity_refresh(incoming, probe, log)
+            .await
     }
 
     /// As for Codex and Claude: only the saved login's Model calls renew it.
@@ -343,13 +349,16 @@ impl Adapter for super::pipeline::Antigravity {
         server: &Server,
         parts: &Parts,
         target: &Target,
+        probe: Option<&Choice>,
     ) -> Result<(AntigravityRoute, Url)> {
         let settings = &server.config.antigravity;
         let route = settings
-            .resolve(
+            .resolve_with(
                 &parts.headers,
                 &server.antigravity_refresh_routes,
                 &server.antigravity_renewed,
+                |token| server.antigravity_identities.known(token, true),
+                probe,
             )
             .await?;
         // Validate the target before any account lookup.

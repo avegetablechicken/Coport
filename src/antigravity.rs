@@ -1065,6 +1065,18 @@ impl Antigravity {
         learned: &RefreshRoutes<AntigravityIdentity>,
         renewed: &RenewedTokens,
     ) -> Result<AntigravityRoute> {
+        self.resolve_with(headers, learned, renewed, |_| None, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_with(
+        &self,
+        headers: &HeaderMap,
+        learned: &RefreshRoutes<AntigravityIdentity>,
+        renewed: &RenewedTokens,
+        known: impl Fn(&str) -> Option<AntigravityIdentity>,
+        tunnel_probe: Option<&Choice>,
+    ) -> Result<AntigravityRoute> {
         let token = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -1110,10 +1122,9 @@ impl Antigravity {
                 .or_else(|| renewed.as_ref().and_then(|r| r.identity.clone()));
             // Antigravity's own login names no account; an explicit probe
             // route lets email routes apply to it, once per login.
-            let probe = self
-                .routing
-                .account_probe
-                .as_ref()
+            let probe = tunnel_probe
+                .filter(|_| !self.account_auth_file_only)
+                .or(self.routing.account_probe.as_ref())
                 .filter(|_| identity.is_none());
             let mut matched = match probe {
                 Some(probe) => route(probe, None, true, true, "antigravity-profile")?,
@@ -1139,20 +1150,20 @@ impl Antigravity {
             ));
         }
         // Issued by a relayed refresh of another account's learned login:
-        // recently, else as the saved routes recorded it before a restart.
+        // recently, else as the saved routes recorded it before a restart,
+        // or already identified by an earlier account lookup.
         if let Some(identity) = renewed
             .and_then(|r| r.identity)
             .or_else(|| learned.access_identity(token))
+            .or_else(|| known(token))
         {
             let proxy = self
                 .account_choice(Some(&identity))
                 .ok_or(Error::config("Antigravity account has no proxy route."))?;
             return route(proxy, Some(identity), false, false, "antigravity-account");
         }
-        let probe = self
-            .routing
-            .account_probe
-            .as_ref()
+        let probe = tunnel_probe
+            .or(self.routing.account_probe.as_ref())
             .or(self.routing.account_default())
             .ok_or(Error::config(
                 "Antigravity account lookup requires routing.account_probe or routing.account_fallback/fallback.",
@@ -1164,10 +1175,11 @@ impl Antigravity {
     /// takes its account's route; with `account_auth_file_only: false`, a
     /// learned refresh token takes its account's, else `account_fallback`,
     /// then `fallback`. Anything else is refused before any connection.
-    pub(crate) async fn resolve_refresh(
+    pub(crate) async fn resolve_refresh_with_probe(
         &self,
         refresh_token: &str,
         learned: &RefreshRoutes<AntigravityIdentity>,
+        tunnel_probe: Option<&Choice>,
     ) -> Result<RefreshRoute> {
         let (login, unavailable) = self
             .saved_for(|login| {
@@ -1179,7 +1191,10 @@ impl Antigravity {
         }) {
             let identity = Self::login_identity(&login, learned);
             if identity.is_none() {
-                if let Some(probe) = &self.routing.account_probe {
+                if let Some(probe) = tunnel_probe
+                    .filter(|_| !self.account_auth_file_only)
+                    .or(self.routing.account_probe.as_ref())
+                {
                     return Ok(RefreshRoute {
                         saved: true,
                         proxy: probe.clone(),
@@ -1215,7 +1230,7 @@ impl Antigravity {
                     probe_token: None,
                 });
             }
-            if let Some(proxy) = self.routing.account_default() {
+            if let Some(proxy) = tunnel_probe.or(self.routing.account_default()) {
                 return Ok(RefreshRoute {
                     saved: false,
                     proxy: proxy.clone(),

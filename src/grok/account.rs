@@ -146,13 +146,24 @@ impl Grok {
         (None, unreadable)
     }
 
+    #[cfg(test)]
     pub(crate) async fn route<'a>(
         &'a self,
         token: &str,
         refresh: bool,
         learned: &RefreshRoutes<GrokAccount>,
-    ) -> Result<(&'a Choice, Option<GrokAccount>, Option<&'a str>)> {
-        self.route_in(self.login_files(), token, refresh, learned)
+    ) -> Result<(Choice, Option<GrokAccount>, Option<&'a str>)> {
+        self.route_with_probe(token, refresh, learned, None).await
+    }
+
+    pub(crate) async fn route_with_probe<'a>(
+        &'a self,
+        token: &str,
+        refresh: bool,
+        learned: &RefreshRoutes<GrokAccount>,
+        tunnel_probe: Option<&Choice>,
+    ) -> Result<(Choice, Option<GrokAccount>, Option<&'a str>)> {
+        self.route_in(self.login_files(), token, refresh, learned, tunnel_probe)
             .await
     }
 
@@ -162,7 +173,8 @@ impl Grok {
         token: &str,
         refresh: bool,
         learned: &RefreshRoutes<GrokAccount>,
-    ) -> Result<(&'a Choice, Option<GrokAccount>, Option<&'a str>)> {
+        tunnel_probe: Option<&Choice>,
+    ) -> Result<(Choice, Option<GrokAccount>, Option<&'a str>)> {
         let known = if self.file_only() {
             None
         } else if refresh {
@@ -191,15 +203,19 @@ impl Grok {
                 .find_map(|key| self.account_selector(key))
         });
         if let Some((key, choice)) = mapped {
-            return Ok((choice, identity, Some(key)));
+            return Ok((choice.clone(), identity, Some(key)));
         }
-        let choice = self.routing.account_default().ok_or_else(|| {
-            if unreadable {
-                unavailable()
-            } else {
-                Error::new(403, "No matching Grok account route.")
-            }
-        })?;
+        let probe = tunnel_probe.filter(|_| identity.is_none() && refresh && !self.file_only());
+        let choice = probe
+            .or(self.routing.account_default())
+            .ok_or_else(|| {
+                if unreadable {
+                    unavailable()
+                } else {
+                    Error::new(403, "No matching Grok account route.")
+                }
+            })?
+            .clone();
         Ok((choice, identity, None))
     }
 
@@ -418,7 +434,13 @@ mod tests {
         let defaults = parse("  routing:\n    account: {'user@example.test': none}\n");
         for (token, refresh) in [("access", false), ("refresh", true)] {
             let (_, identity, label) = defaults
-                .route_in(vec![broken.clone(), saved.clone()], token, refresh, &routes)
+                .route_in(
+                    vec![broken.clone(), saved.clone()],
+                    token,
+                    refresh,
+                    &routes,
+                    None,
+                )
                 .await
                 .unwrap();
             assert_eq!(label, Some("user@example.test"));
@@ -428,14 +450,16 @@ mod tests {
         // fallback still carries it.
         for (files, status) in [(vec![saved.clone()], 403), (vec![broken.clone()], 502)] {
             assert!(matches!(
-                defaults.route_in(files, "unknown", false, &routes).await,
+                defaults
+                    .route_in(files, "unknown", false, &routes, None)
+                    .await,
                 Err(Error { status: s, .. }) if s == status
             ));
         }
         let fallback =
             parse("  account_auth_file_only: false\n  routing:\n    account_fallback: none\n");
         let (_, identity, label) = fallback
-            .route_in(vec![broken.clone()], "unknown", false, &routes)
+            .route_in(vec![broken.clone()], "unknown", false, &routes, None)
             .await
             .unwrap();
         assert!(identity.is_none() && label.is_none());
@@ -443,7 +467,7 @@ mod tests {
             parse("  account_auth_file_only: true\n  routing:\n    account_fallback: none\n");
         assert!(matches!(
             strict
-                .route_in(vec![broken], "unknown", false, &routes)
+                .route_in(vec![broken], "unknown", false, &routes, None)
                 .await,
             Err(Error { status: 502, .. })
         ));

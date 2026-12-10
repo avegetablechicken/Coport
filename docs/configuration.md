@@ -67,7 +67,10 @@ upgrading. The old key is rejected rather than silently broadening an API-only
 route to account traffic. Each service has its own default. Explicit account
 routes take priority over `account_fallback`, which takes priority over `fallback`.
 Unknown refresh tokens use `account_fallback`, then `fallback`; Claude first tries
-`account_probe`. These unknown-account paths require `account_auth_file_only: false`.
+`account_probe`. Proxy-port clients may also specify a per-tunnel probe exit
+via standard proxy URL userinfo (`http://probe=<proxy>@127.0.0.1:<port>`) without
+setting a global fallback; see [Connecting clients](clients.md#per-tunnel-probe-proxy-via-proxy-url-userinfo).
+These unknown-account paths require `account_auth_file_only: false`.
 Successful refresh responses teach the next token's account route.
 Fallbacks apply when no route matches, not when a selected route fails. Ordered
 candidates within a selected route keep their existing reachability behavior.

@@ -405,7 +405,7 @@ impl Claude {
         token: &str,
         learned: Option<&ClaudeIdentity>,
     ) -> Result<(Choice, Option<String>, bool)> {
-        self.resolve_refresh_with_profile(token, learned, |_, _| async {
+        self.resolve_refresh_with_profile(token, learned, None, |_, _| async {
             Err(Error::config("Claude account has no proxy route."))
         })
         .await
@@ -415,6 +415,7 @@ impl Claude {
         &self,
         token: &str,
         learned: Option<&ClaudeIdentity>,
+        tunnel_probe: Option<&Choice>,
         lookup: F,
     ) -> Result<(Choice, Option<String>, bool)>
     where
@@ -460,7 +461,9 @@ impl Claude {
                 Err(error) => {
                     // Older releases saved the rotated pair without its refresh route.
                     // Only the paired access token may identify this saved refresh token.
-                    let probe = self.routing.account_probe.as_ref();
+                    let probe = tunnel_probe
+                        .filter(|_| !self.account_auth_file_only)
+                        .or(self.routing.account_probe.as_ref());
                     let access = saved["claudeAiOauth"]["accessToken"]
                         .as_str()
                         .filter(|v| valid_token(v));
@@ -483,10 +486,8 @@ impl Claude {
             return Ok((proxy, identity.map(|i| i.account_id), true));
         }
         if !self.account_auth_file_only {
-            if let Some(proxy) = self
-                .routing
-                .account_probe
-                .as_ref()
+            if let Some(proxy) = tunnel_probe
+                .or(self.routing.account_probe.as_ref())
                 .or(self.routing.account_default())
             {
                 return Ok((proxy.clone(), None, false));
@@ -505,13 +506,15 @@ impl Claude {
     }
 
     pub async fn resolve(&self, headers: &HeaderMap) -> Result<ClaudeRoute> {
-        self.resolve_with(headers, None).await
+        self.resolve_with(headers, None, |_| None, None).await
     }
 
     pub(crate) async fn resolve_with(
         &self,
         headers: &HeaderMap,
         learned: Option<&RefreshRoutes<ClaudeIdentity>>,
+        known: impl Fn(&str) -> Option<ClaudeIdentity>,
+        tunnel_probe: Option<&Choice>,
     ) -> Result<ClaudeRoute> {
         let auth = headers.get("authorization");
         let key = headers.get("x-api-key");
@@ -565,7 +568,10 @@ impl Claude {
                     Ok(proxy) => matches.push(proxy),
                     // Missing or stale local metadata can be resolved using the
                     // saved token and an explicitly configured probe route.
-                    Err(_) if self.routing.account_probe.is_some() => {
+                    Err(_)
+                        if self.routing.account_probe.is_some()
+                            || (!self.account_auth_file_only && tunnel_probe.is_some()) =>
+                    {
                         local_needs_profile = true;
                     }
                     Err(error) => return Err(error),
@@ -626,9 +632,13 @@ impl Claude {
             ));
         }
         // An access token issued by a relayed refresh of a learned account
-        // routes directly to that account, without a profile lookup.
+        // (or already identified by an earlier profile lookup) routes directly
+        // to that account, without a profile lookup.
         if bearer && !matched_account {
-            if let Some(identity) = learned.and_then(|routes| routes.access_identity(token)) {
+            if let Some(identity) = learned
+                .and_then(|routes| routes.access_identity(token))
+                .or_else(|| known(token))
+            {
                 let proxy = self.account_choice(Some(&identity))?;
                 let configured = self.mapped_choice(&identity).is_some();
                 return Ok(ClaudeRoute::Account(AccountRoute {
@@ -650,7 +660,9 @@ impl Claude {
         let (provider, proxy, configured) = if let Some(proxy) = matches.pop() {
             ("claude-account".into(), proxy, true)
         } else if needs_profile {
-            let proxy = self.routing.account_probe.as_ref()
+            let proxy = tunnel_probe
+                .filter(|_| !self.account_auth_file_only)
+                .or(self.routing.account_probe.as_ref())
                 .or(self.routing.account_default())
                 .ok_or(Error::config(
                     "Claude profile lookup requires routing.account_probe or routing.account_fallback/fallback.",

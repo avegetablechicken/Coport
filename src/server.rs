@@ -34,6 +34,15 @@ use url::Url;
 type Relay = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 /// A decrypted tunnel's CONNECT record, written once a request inside it is routed.
 type TunnelLog = Arc<Mutex<Option<RequestLog>>>;
+/// Context carried from an accepted CONNECT into its decrypted HTTP requests.
+struct Tunnel {
+    destination: Arc<crate::credential_proxy::Destination>,
+    /// Optional per-tunnel probe exit parsed from CONNECT `Proxy-Authorization`.
+    /// Used only for unknown credentials when `account_auth_file_only: false`;
+    /// never overrides a known credential's route.
+    probe: Option<Choice>,
+    log: TunnelLog,
+}
 
 /// Logged on every routed request: whether its credential is one the
 /// configuration holds or maps.
@@ -427,9 +436,10 @@ impl Server {
         mut incoming: Request<Incoming>,
         framing: Result<()>,
         relay: tokio::sync::mpsc::UnboundedSender<Relay>,
-        destination: Option<Arc<crate::credential_proxy::Destination>>,
-        tunnel: Option<TunnelLog>,
+        tunnel: Option<Arc<Tunnel>>,
     ) -> std::io::Result<Response<Body>> {
+        let destination = tunnel.as_ref().map(|t| t.destination.as_ref());
+        let probe = tunnel.as_ref().and_then(|t| t.probe.as_ref());
         let mut target = incoming
             .uri()
             .path_and_query()
@@ -443,13 +453,13 @@ impl Server {
         let connect = incoming.method() == "CONNECT";
         let origin_form = incoming.uri().scheme().is_none() && incoming.uri().authority().is_none();
         let addressed_here =
-            !origin_form && !connect && self.addressed_here(incoming.uri(), destination.as_deref());
-        let valid = match &destination {
+            !origin_form && !connect && self.addressed_here(incoming.uri(), destination);
+        let valid = match destination {
             // Inside a decrypted CONNECT, targets take the explicit upstream form.
             Some(_) => !connect && (origin_form && target.starts_with('/') || addressed_here),
             None => connect || origin_form || addressed_here,
         };
-        if let Some(destination) = destination.as_ref().filter(|_| valid) {
+        if let Some(destination) = destination.filter(|_| valid) {
             target = format!("{}{target}", destination.scope);
         }
         if framing.is_ok()
@@ -484,7 +494,7 @@ impl Server {
             log.field("model_transport", "http");
         }
         crate::observability::request_ids::headers(incoming.headers(), &mut log.fields);
-        if let Some(destination) = &destination {
+        if let Some(destination) = destination {
             log.field(
                 "client_connect",
                 destination.scope.rsplit("://").next().unwrap_or(""),
@@ -518,11 +528,11 @@ impl Server {
         }
         if connect {
             return Ok(match self.connect(&incoming, &mut log) {
-                Ok(destination) => {
+                Ok((destination, probe)) => {
                     log.status = 200;
                     log.field("routing", "credential");
                     let upgraded = hyper::upgrade::on(&mut incoming);
-                    let _ = relay.send(self.clone().decrypt(upgraded, destination, log));
+                    let _ = relay.send(self.clone().decrypt(upgraded, destination, probe, log));
                     Response::builder().status(200).body(empty()).unwrap()
                 }
                 Err(error) => reject(&mut log, error),
@@ -539,9 +549,11 @@ impl Server {
             .headers()
             .contains_key("upgrade")
             .then(|| hyper::upgrade::on(&mut incoming));
-        let forwarded = self.forward(incoming, &target, service, &mut log).await;
+        let forwarded = self
+            .forward(incoming, &target, service, probe, &mut log)
+            .await;
         if let Some(tunnel) = &tunnel {
-            record_tunnel(tunnel, &log);
+            record_tunnel(&tunnel.log, &log);
         }
         match forwarded {
             Ok(mut upstream) => {
@@ -682,7 +694,7 @@ impl Server {
         &self,
         incoming: &Request<Incoming>,
         log: &mut RequestLog,
-    ) -> Result<Arc<crate::credential_proxy::Destination>> {
+    ) -> Result<(Arc<crate::credential_proxy::Destination>, Option<Choice>)> {
         if incoming.uri().scheme().is_some()
             || incoming.uri().path_and_query().is_some()
             || incoming.headers().contains_key("transfer-encoding")
@@ -707,7 +719,7 @@ impl Server {
                 "CONNECT requires proxy port credential routing.",
             ));
         };
-        proxy.destination(&host, port).ok_or_else(|| {
+        let destination = proxy.destination(&host, port).ok_or_else(|| {
             Error::new(
                 403,
                 if proxy.is_uncovered(&host, port) {
@@ -716,7 +728,12 @@ impl Server {
                     "CONNECT is served only for API hosts routed by credential."
                 },
             )
-        })
+        })?;
+        let probe = parse_tunnel_probe(&self.config, incoming.headers())?;
+        if let Some(choice) = &probe {
+            log.field("probe_proxy", choice.label());
+        }
+        Ok((destination, probe))
     }
 
     /// Whether an absolute-form target names this listener on a loopback
@@ -771,6 +788,7 @@ impl Server {
         self: Arc<Self>,
         upgrade: hyper::upgrade::OnUpgrade,
         destination: Arc<crate::credential_proxy::Destination>,
+        probe: Option<Choice>,
         mut log: RequestLog,
     ) -> Relay {
         Box::pin(async move {
@@ -785,7 +803,13 @@ impl Server {
             match tokio::time::timeout(Duration::from_secs(30), handshake).await {
                 Ok(Ok(tls)) => {
                     log.finish();
-                    self.serve_http(tls, Some(destination), Some(log)).await;
+                    // Dropping the last reference writes a CONNECT no request claimed.
+                    let tunnel = Arc::new(Tunnel {
+                        destination,
+                        probe,
+                        log: Arc::new(Mutex::new(Some(log))),
+                    });
+                    self.serve_http(tls, Some(tunnel)).await;
                 }
                 Ok(Err(reason)) => log.fail(reason),
                 Err(_) => log.fail("client_tls_timeout"),
@@ -931,21 +955,14 @@ impl Server {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_http(socket, None, None).await
+        self.serve_http(socket, None).await
     }
 
     /// Boxed, since a decrypted CONNECT serves its own connection from a relay.
-    fn serve_http<S>(
-        self: Arc<Self>,
-        mut socket: S,
-        destination: Option<Arc<crate::credential_proxy::Destination>>,
-        tunnel: Option<RequestLog>,
-    ) -> Relay
+    fn serve_http<S>(self: Arc<Self>, mut socket: S, tunnel: Option<Arc<Tunnel>>) -> Relay
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        // Dropping the last reference writes a CONNECT no request claimed.
-        let tunnel: Option<TunnelLog> = tunnel.map(|log| Arc::new(Mutex::new(Some(log))));
         Box::pin(async move {
             let prefix = match tokio::time::timeout(Duration::from_secs(30), read_head(&mut socket))
                 .await
@@ -958,11 +975,11 @@ impl Server {
                     };
                     // A decrypted tunnel was opened for its requests, so a
                     // missing or invalid one is recorded rather than dropped.
-                    if let Some(destination) = &destination {
+                    if let Some(tunnel) = &tunnel {
                         self.logger.write(
                             "request_rejected",
                             json!({
-                                "client_connect": destination.scope.rsplit("://").next().unwrap_or(""),
+                                "client_connect": tunnel.destination.scope.rsplit("://").next().unwrap_or(""),
                                 "status": status.to_string(),
                                 "reason": reason,
                             })
@@ -995,13 +1012,8 @@ impl Server {
                         framing: framing::Tracker::new(verdicts.clone()),
                     }),
                     service_fn(move |r| {
-                        self.clone().handle(
-                            r,
-                            verdicts.pop(),
-                            relay_tx.clone(),
-                            destination.clone(),
-                            tunnel.clone(),
-                        )
+                        self.clone()
+                            .handle(r, verdicts.pop(), relay_tx.clone(), tunnel.clone())
                     }),
                 )
                 .with_upgrades();
@@ -1014,6 +1026,57 @@ impl Server {
             }
         })
     }
+}
+
+/// Parse an optional per-tunnel probe proxy from CONNECT `Proxy-Authorization`.
+/// Only standard HTTP Basic authentication carrying username `probe=<proxy>`
+/// and an empty password is accepted; `<proxy>` must name a configured proxy
+/// or `none`. Raw header contents are never echoed in errors or logs.
+fn parse_tunnel_probe(config: &Config, headers: &HeaderMap) -> Result<Option<Choice>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut values = headers.get_all("proxy-authorization").iter();
+    let Some(header) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Error::new(400, "Duplicate Proxy-Authorization header."));
+    }
+    let invalid = || {
+        Error::new(
+            400,
+            "Invalid Proxy-Authorization header; use Basic authentication with username probe=<proxy> and an empty password.",
+        )
+    };
+    let raw = header.to_str().map_err(|_| invalid())?.trim();
+    let split = raw
+        .find(|c: char| c.is_ascii_whitespace())
+        .ok_or_else(invalid)?;
+    let (scheme, rest) = raw.split_at(split);
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Err(invalid());
+    }
+    let encoded = rest.trim();
+    if encoded.is_empty() {
+        return Err(invalid());
+    }
+    let decoded = STANDARD.decode(encoded).map_err(|_| invalid())?;
+    let credentials = String::from_utf8(decoded).map_err(|_| invalid())?;
+    let (user, password) = credentials.split_once(':').ok_or_else(invalid)?;
+    if !password.is_empty() {
+        return Err(invalid());
+    }
+    let name = user.strip_prefix("probe=").ok_or_else(invalid)?;
+    if name.is_empty() {
+        return Err(invalid());
+    }
+    let choice = Choice::One(name.to_owned());
+    config.validate_choice(&choice).map_err(|_| {
+        Error::new(
+            403,
+            "Unknown probe proxy in Proxy-Authorization; name a configured proxy or none.",
+        )
+    })?;
+    Ok(Some(choice))
 }
 
 /// Send FIN before discarding unread input. Closing a socket with a rejected

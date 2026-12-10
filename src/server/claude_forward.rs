@@ -110,6 +110,7 @@ impl Adapter for Claude {
         server: &Server,
         incoming: Request<Incoming>,
         (): (),
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         let (parts, bytes) = Server::token_refresh_body(incoming).await?;
@@ -122,13 +123,18 @@ impl Adapter for Claude {
         let (proxy, account_id, configured) = server
             .config
             .claude
-            .resolve_refresh_with_profile(&token, existing.as_ref(), |access, probe| async move {
-                let named = server
-                    .lookup_account::<Claude>(&access, &probe, logger)
-                    .await?;
-                *recovered = Some(named.clone());
-                Ok(named)
-            })
+            .resolve_refresh_with_profile(
+                &token,
+                existing.as_ref(),
+                probe,
+                |access, probe| async move {
+                    let named = server
+                        .lookup_account::<Claude>(&access, &probe, logger)
+                        .await?;
+                    *recovered = Some(named.clone());
+                    Ok(named)
+                },
+            )
             .await?;
         // A learned or saved refresh token names its account; a probe has none.
         RouteRecord {
@@ -164,11 +170,21 @@ impl Adapter for Claude {
         true
     }
 
-    async fn account(server: &Server, parts: &Parts, target: &Target) -> Result<ClaudeRoute> {
+    async fn account(
+        server: &Server,
+        parts: &Parts,
+        target: &Target,
+        probe: Option<&Choice>,
+    ) -> Result<ClaudeRoute> {
         let route = server
             .config
             .claude
-            .resolve_with(&parts.headers, Some(&server.refresh_routes))
+            .resolve_with(
+                &parts.headers,
+                Some(&server.refresh_routes),
+                |token| server.claude_identities.known(token, true),
+                probe,
+            )
             .await?;
         // Validate against the matched credential's upstream, before any
         // OAuth profile lookup. Named settings can override the global base.

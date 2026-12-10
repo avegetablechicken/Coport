@@ -33,6 +33,7 @@ pub(super) trait Adapter {
         server: &Server,
         incoming: Request<Incoming>,
         own: Self::Own,
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response>;
 
@@ -41,7 +42,12 @@ pub(super) trait Adapter {
 
     /// The account Route, with no remote request: the rotation lock may be
     /// held.
-    async fn account(server: &Server, parts: &Parts, target: &Target) -> Result<Self::Pending>;
+    async fn account(
+        server: &Server,
+        parts: &Parts,
+        target: &Target,
+        probe: Option<&Choice>,
+    ) -> Result<Self::Pending>;
 
     /// The access token of the Saved login the Route may renew.
     fn saved_login(pending: &Self::Pending) -> Option<&str>;
@@ -215,6 +221,7 @@ impl Server {
         incoming: Request<Incoming>,
         target: &Target,
         app: Service,
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         if incoming.headers().keys().any(|name| {
@@ -250,19 +257,19 @@ impl Server {
         }
         match app {
             Service::Codex => {
-                self.pipeline::<Codex>(incoming, target, app, websocket, log)
+                self.pipeline::<Codex>(incoming, target, app, websocket, probe, log)
                     .await
             }
             Service::Claude => {
-                self.pipeline::<Claude>(incoming, target, app, websocket, log)
+                self.pipeline::<Claude>(incoming, target, app, websocket, probe, log)
                     .await
             }
             Service::Antigravity => {
-                self.pipeline::<Antigravity>(incoming, target, app, websocket, log)
+                self.pipeline::<Antigravity>(incoming, target, app, websocket, probe, log)
                     .await
             }
             Service::Grok => {
-                self.pipeline::<Grok>(incoming, target, app, websocket, log)
+                self.pipeline::<Grok>(incoming, target, app, websocket, probe, log)
                     .await
             }
         }
@@ -274,12 +281,13 @@ impl Server {
         target: &Target,
         app: Service,
         websocket: bool,
+        probe: Option<&Choice>,
         log: &mut RequestLog,
     ) -> Result<reqwest::Response> {
         let (mut parts, body) = incoming.into_parts();
         let (route, snapshot) = match A::plan(self, &mut parts, target).await? {
             Plan::Own(own) => {
-                return A::own(self, Request::from_parts(parts, body), own, log).await;
+                return A::own(self, Request::from_parts(parts, body), own, probe, log).await;
             }
             Plan::Route(route) => (route, None),
             Plan::Account => {
@@ -307,7 +315,7 @@ impl Server {
                         }
                     }
                 }
-                let pending = A::account(self, &parts, target).await?;
+                let pending = A::account(self, &parts, target, probe).await?;
                 let snapshot = match A::saved_login(&pending).filter(|_| renews) {
                     Some(token) => self.refresh_snapshot(app, token).await,
                     None => None,
