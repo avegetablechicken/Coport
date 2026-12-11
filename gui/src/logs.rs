@@ -228,9 +228,8 @@ impl LogFeed {
             .rposition(|e| e.event == "server_started")
             .map_or(0, |i| i + 1);
         let mut stats = Stats::default();
-        // The upstream status and reason of each route's latest failed probe.
-        let mut last_probe_failure: BTreeMap<Route, (Option<Value>, Option<Value>)> =
-            BTreeMap::new();
+        // Older daemons logged failure details only on the preceding probe.
+        let mut pending_probes = BTreeMap::<Route, &Entry>::new();
         for e in s.entries.range(start..) {
             match e.event.as_str() {
                 "current_route" | "route_unavailable" => stats.routes.push(e.clone()),
@@ -242,15 +241,9 @@ impl LogFeed {
                             e.get("transport").unwrap_or_default().to_owned(),
                         );
                         if e.get("probe_success") == Some("false") {
-                            let status = e
-                                .fields
-                                .get("upstream_status")
-                                .filter(|v| !v.is_null())
-                                .cloned();
-                            let reason = e.fields.get("reason").filter(|v| !v.is_null()).cloned();
-                            last_probe_failure.insert(route, (status, reason));
-                        } else if e.get("probe_success") == Some("true") {
-                            last_probe_failure.remove(&route);
+                            pending_probes.insert(route, e);
+                        } else {
+                            pending_probes.remove(&route);
                         }
                     }
                 }
@@ -262,14 +255,18 @@ impl LogFeed {
                             e.get("transport").unwrap_or_default().to_owned(),
                         );
                         let mut entry = e.clone();
-                        // Backfill failure details from the matching probe for older logs
-                        // whose `route_health` events did not record them directly.
-                        if let (Some("false"), Some((status, reason))) =
-                            (entry.get("available"), last_probe_failure.get(&route))
+                        // A request or recovery also supersedes a pending probe.
+                        // A reason without a status (e.g. timeout) is complete.
+                        if let Some(probe) = pending_probes.remove(&route)
+                            && matches!(e.get("source"), Some("probe") | None)
+                            && e.get("available") == Some("false")
+                            && !e.fields.contains_key("reason")
+                            && !e.fields.contains_key("upstream_status")
                         {
-                            for (key, value) in [("upstream_status", status), ("reason", reason)] {
-                                if let Some(value) = value {
-                                    entry.fields.entry(key).or_insert_with(|| value.clone());
+                            for key in ["upstream_status", "reason"] {
+                                if let Some(value) = probe.fields.get(key).filter(|v| !v.is_null())
+                                {
+                                    entry.fields.insert(key.into(), value.clone());
                                 }
                             }
                         }
@@ -609,6 +606,51 @@ mod tests {
             Some(&serde_json::json!(407))
         );
         assert_eq!(entry.get("reason"), Some("proxy_authentication"));
+    }
+
+    #[test]
+    fn route_health_never_reuses_an_unrelated_probe_status() {
+        use serde_json::json;
+        let failed = json!({"event":"proxy_probe", "probe_success":"false",
+            "upstream_status":407, "reason":"proxy_authentication"});
+        let legacy = json!({"event":"route_health", "source":"probe", "available":"false"});
+        let recovered = json!({"event":"route_health", "source":"request", "available":"true"});
+        let timeout = json!({"event":"route_health", "source":"request",
+            "available":"false", "reason":"timeout"});
+        for events in [
+            vec![&failed, &legacy, &recovered, &timeout],
+            vec![&failed, &legacy, &legacy],
+            vec![&failed, &recovered, &legacy],
+            vec![
+                &failed,
+                &json!({"event":"route_health", "source":"request", "available":"false"}),
+            ],
+            vec![
+                &failed,
+                &json!({"event":"route_health", "source":"probe",
+                "available":"false", "reason":"timeout"}),
+            ],
+        ] {
+            let feed = LogFeed {
+                store: Arc::new(Mutex::new(Store::default())),
+            };
+            let mut data = Vec::new();
+            for event in &events {
+                let mut entry = (*event).clone();
+                entry["proxy_endpoint"] = "http://127.0.0.1:8080".into();
+                entry["origin"] = "https://a.example/".into();
+                entry["transport"] = "http".into();
+                data.extend_from_slice(format!("{entry}\n").as_bytes());
+            }
+            assert!(feed.ingest(&mut data));
+            let stats = feed.stats();
+            let entry = stats.route_health.values().next().unwrap();
+            assert!(!entry.fields.contains_key("upstream_status"), "{events:?}");
+            assert_eq!(
+                entry.fields.get("reason"),
+                events.last().unwrap().get("reason")
+            );
+        }
     }
 
     #[test]
