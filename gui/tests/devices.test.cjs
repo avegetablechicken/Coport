@@ -506,6 +506,47 @@ test('a range left by the refresh shows Merged Traffic beside its peer cards wit
   pending[2].resolve([complete(360, 5)]);
 });
 
+test('a pending cache read from the previous refresh must not block the current selection', async () => {
+  const pending = [];
+  const h = devicesHarness((command, args) => command === 'get_merged_data'
+    ? new Promise(resolve => pending.push({ args, resolve })) : Promise.resolve([]));
+  const change = value => h.listeners.change({ target: Object.assign(scripts.element('devices-traffic-range'), { value }) });
+  const peers = { minutes: 360, scope: 'model', traffic: { requests: 3 },
+    sources: [{ name: 'MS', included: true, traffic: { requests: 3 } }] };
+  const complete = { ...peers, local: { requests: 1 }, traffic: { requests: 4 } };
+  const day = { ...complete, minutes: 1440 };
+  h.deviceList.views['360:model'] = peers;
+  h.ui.deviceTrafficMinutes = 1440;
+  const first = h.deviceList.refresh();
+  pending[0].args.onUpdate.onmessage([day]);
+  const oldCache = change('360');
+  assert.equal(pending[1].args.refreshRemote, false);
+  await change('1440');
+  pending[0].resolve([day, peers]);
+  await first;
+
+  // The user can start a second refresh before the first cache read completes.
+  const second = h.deviceList.refresh();
+  assert.equal(pending[2].args.refreshRemote, true);
+  const back = change('360');
+  assert.equal(pending.length, 4, 'A new refresh needs its own cache read');
+  assert.equal(pending[3].args.refreshRemote, false);
+  const stale = { ...complete, traffic: { requests: 99 } };
+  pending[1].args.onUpdate.onmessage([stale]);
+  pending[1].resolve([stale]);
+  await oldCache;
+  assert.match(h.mergedDataBlock(), /Loading traffic/);
+  await change('360');
+  assert.equal(pending.length, 4, 'The old read cannot clear the new read’s marker');
+  pending[3].resolve([complete]);
+  await back;
+  assert.match(h.devicesPage(), /device\/ms:model:3/);
+  assert.match(h.mergedDataBlock(), /merged:model:4/);
+  pending[2].resolve([day, peers]);
+  await second;
+  pending[4].resolve([day, complete]);
+});
+
 test('rapid range and category changes prioritize the latest missing selection and ignore superseded requests', async () => {
   const pending = [];
   const h = devicesHarness((command, args) => command === 'get_merged_data'

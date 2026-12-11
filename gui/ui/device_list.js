@@ -29,8 +29,6 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
     remote: false,
     /// The range/category the active remote refresh is prioritizing.
     remoteSelection: null,
-    /// The range/category a read beside that refresh is completing with this device.
-    completing: null,
     request: 0,
     error: "",
     updating: false,
@@ -136,6 +134,9 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
     }
   }
 
+  // Each range can have a cache read in flight for the current refresh.
+  const completing = new Map();
+
   /// A range chosen during a peer refresh shows its frame from the last
   /// refresh: the peers it read, without this device. Complete that frame from
   /// the same cached peers beside the refresh, which it neither supersedes nor
@@ -144,9 +145,9 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
   async function completeShown() {
     const range = minutes() || 30, scope = trafficViews.scope || "model";
     const key = `${range}:${scope}`;
-    if (!list.views?.[key] || hasThisDevice(list.views[key]) || list.completing === key) return;
-    list.completing = key;
     const request = list.request;
+    if (!list.views?.[key] || hasThisDevice(list.views[key]) || completing.get(key) === request) return;
+    completing.set(key, request);
     const requestedDevices = list.devices.map(d => ({ id: d.id, name: d.name }));
     // Only a frame still without this device takes it; a newer read's frame stays.
     const take = data => {
@@ -168,7 +169,7 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
     } catch {
       // The refresh completes this range itself once it finishes.
     } finally {
-      if (list.completing === key) list.completing = null;
+      if (completing.get(key) === request) completing.delete(key);
     }
   }
 
