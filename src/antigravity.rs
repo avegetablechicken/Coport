@@ -1122,9 +1122,15 @@ impl Antigravity {
                 .or_else(|| renewed.as_ref().and_then(|r| r.identity.clone()));
             // Antigravity's own login names no account; an explicit probe
             // route lets email routes apply to it, once per login.
-            let probe = tunnel_probe
-                .filter(|_| !self.account_auth_file_only)
-                .or(self.routing.account_probe.as_ref())
+            let probe = self
+                .routing
+                .account_probe
+                .as_ref()
+                .or_else(|| {
+                    tunnel_probe.filter(|_| {
+                        !self.account_auth_file_only && self.routing.account_default().is_none()
+                    })
+                })
                 .filter(|_| identity.is_none());
             let mut matched = match probe {
                 Some(probe) => route(probe, None, true, true, "antigravity-profile")?,
@@ -1191,10 +1197,9 @@ impl Antigravity {
         }) {
             let identity = Self::login_identity(&login, learned);
             if identity.is_none() {
-                if let Some(probe) = tunnel_probe
-                    .filter(|_| !self.account_auth_file_only)
-                    .or(self.routing.account_probe.as_ref())
-                {
+                // Only the configured probe may receive the paired access token
+                // and carry this saved refresh if that token has expired.
+                if let Some(probe) = &self.routing.account_probe {
                     return Ok(RefreshRoute {
                         saved: true,
                         proxy: probe.clone(),
@@ -1987,6 +1992,37 @@ mod tests {
             "/v1internal:loadCodeAssist?access_token=x".into(),
         ] {
             assert_eq!(query_token(&other).unwrap(), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_does_not_replace_a_saved_logins_probe_or_fallback() {
+        let _login = TEST_LOGIN.lock().await;
+        set_test_login(TEST_SAVED_TOKEN, "saved-refresh");
+        let learned = RefreshRoutes::default();
+        let tunnel = Choice::direct();
+        for (setting, lookup) in [("account_probe", true), ("account_fallback", false)] {
+            let ag = config(&format!(
+                "antigravity:\n  account_auth_file_only: false\n  routing:\n    account:\n      bob@example.com: jp\n    {setting}: us\n"
+            )).antigravity;
+            let route = ag
+                .resolve_with(
+                    &headers(TEST_SAVED_TOKEN),
+                    &learned,
+                    &RenewedTokens::default(),
+                    |_| None,
+                    Some(&tunnel),
+                )
+                .await
+                .unwrap();
+            assert_eq!(route.proxy.label(), "us");
+            assert_eq!(route.needs_profile, lookup);
+            let refresh = ag
+                .resolve_refresh_with_probe("saved-refresh", &learned, Some(&tunnel))
+                .await
+                .unwrap();
+            assert_eq!(refresh.proxy.label(), "us");
+            assert_eq!(refresh.probe_token.is_some(), lookup);
         }
     }
 

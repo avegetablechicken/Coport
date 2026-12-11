@@ -294,9 +294,12 @@ http://probe=<proxy>@127.0.0.1:8787
 password (clients encode `probe=<proxy>:` in `CONNECT` `Proxy-Authorization:
 Basic`). Coport enforces these boundaries:
 
-- **Never overrides known accounts**: saved logins, JWT-identified accounts,
-  learned refresh/access tokens, and cached profile lookups always use their
-  configured `routing.account` route, ignoring the tunnel's `probe=<proxy>`.
+- **Known accounts keep their routes.** A tunnel cannot replace the configured
+  route of a saved login or an account identified by a JWT, a learned token,
+  or a cached profile. For an unidentified saved login, the tunnel can help
+  look up an access token the client presents only when no configured probe
+  or fallback applies. A saved refresh token never lets the client choose
+  the exit for the paired access token on disk or for the refresh itself.
 - **Bootstrap and profile lookup only**: the tunnel probe exit is used only for
   unknown token refreshes (Codex, Claude, Antigravity, Grok) and unknown
   account lookups (Claude `/api/oauth/profile`, Antigravity

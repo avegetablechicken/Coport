@@ -461,9 +461,9 @@ impl Claude {
                 Err(error) => {
                     // Older releases saved the rotated pair without its refresh route.
                     // Only the paired access token may identify this saved refresh token.
-                    let probe = tunnel_probe
-                        .filter(|_| !self.account_auth_file_only)
-                        .or(self.routing.account_probe.as_ref());
+                    // The client supplied only the refresh token. It cannot
+                    // choose the exit for the paired access token on disk.
+                    let probe = self.routing.account_probe.as_ref();
                     let access = saved["claudeAiOauth"]["accessToken"]
                         .as_str()
                         .filter(|v| valid_token(v));
@@ -540,7 +540,7 @@ impl Claude {
         let mut identity = None;
         let mut unavailable = false;
         let mut matched_account = false;
-        let mut local_needs_profile = false;
+        let mut local_probe = None;
         let account_sources = self.account_sources();
         if bearer {
             let mut sources = Vec::new();
@@ -568,13 +568,13 @@ impl Claude {
                     Ok(proxy) => matches.push(proxy),
                     // Missing or stale local metadata can be resolved using the
                     // saved token and an explicitly configured probe route.
-                    Err(_)
-                        if self.routing.account_probe.is_some()
-                            || (!self.account_auth_file_only && tunnel_probe.is_some()) =>
-                    {
-                        local_needs_profile = true;
+                    Err(error) => {
+                        let probe = self.routing.account_probe.as_ref().or_else(|| {
+                            tunnel_probe
+                                .filter(|_| !self.account_auth_file_only && identity.is_none())
+                        });
+                        local_probe = Some(probe.ok_or(error)?);
                     }
-                    Err(error) => return Err(error),
                 }
             }
         }
@@ -599,7 +599,7 @@ impl Claude {
             })
             .await?;
         unavailable |= found.unavailable;
-        if found.named.is_some() && (!matches.is_empty() || local_needs_profile) {
+        if found.named.is_some() && matched_account {
             return Err(Error::new(
                 409,
                 "Claude credential matches multiple routes.",
@@ -654,14 +654,14 @@ impl Claude {
                 }));
             }
         }
-        let needs_profile = local_needs_profile || (bearer && !matched_account);
+        let needs_profile = local_probe.is_some() || (bearer && !matched_account);
         // A saved login is configured; a profile lookup decides for an
         // unknown token (see `apply_profile`); fallbacks are not.
         let (provider, proxy, configured) = if let Some(proxy) = matches.pop() {
             ("claude-account".into(), proxy, true)
         } else if needs_profile {
-            let proxy = tunnel_probe
-                .filter(|_| !self.account_auth_file_only)
+            let proxy = local_probe
+                .or(tunnel_probe)
                 .or(self.routing.account_probe.as_ref())
                 .or(self.routing.account_default())
                 .ok_or(Error::config(

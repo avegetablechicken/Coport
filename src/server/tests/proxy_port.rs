@@ -1355,3 +1355,80 @@ async fn connect_probe_fails_closed_on_invalid_headers_and_respects_file_only() 
         assert!(!log.contains(secret), "secret {secret} leaked to log");
     }
 }
+
+#[tokio::test]
+async fn connect_probe_cannot_redirect_a_saved_antigravity_refresh_after_a_401() {
+    let _login = crate::antigravity::TEST_LOGIN.lock().await;
+    crate::antigravity::set_test_login(crate::antigravity::TEST_SAVED_TOKEN, "saved-refresh");
+    let mut fixed = fixture("http", "status_401").await;
+    let mut other = fixture("http", "status_401").await;
+    let fixed_url = format!("http://{}", fixed.addr);
+    let other_url = format!("http://{}", other.addr);
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  fixed: {fixed_url}\n  other: {other_url}\nantigravity:\n  account_auth_file_only: false\n  routing:\n    account_probe: fixed\n    account:\n      remote@example.invalid: fixed\n"
+    )).await;
+    trust(&running, &fixed, &fixed_url);
+    trust(&running, &other, &other_url);
+    let client = proxy_port_client_via(&running, &proxy_url_with_userinfo(&running, "probe=other"));
+    let response = client
+        .post("https://oauth2.googleapis.com/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "client_id={}&grant_type=refresh_token&refresh_token=saved-refresh",
+            crate::antigravity::TEST_CLIENT_ID
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    // Both the lookup and the refresh must use the configured probe.
+    assert!(other.requests.try_recv().is_err());
+    let requests = take_requests(&mut fixed);
+    assert!(
+        requests
+            .iter()
+            .any(|s| s.starts_with("GET /oauth2/v2/userinfo "))
+    );
+    assert!(requests.iter().any(|s| s.starts_with("POST /token ")));
+}
+
+#[tokio::test]
+async fn connect_probe_cannot_redirect_the_lookup_for_a_saved_claude_refresh() {
+    let mut fixed = fixture("http", "oauth_json").await;
+    let mut other = fixture("http", "oauth_json").await;
+    let fixed_url = format!("http://{}", fixed.addr);
+    let other_url = format!("http://{}", other.addr);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"saved-access","refreshToken":"saved-refresh"}}"#,
+    )
+    .unwrap();
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  fixed: {fixed_url}\n  other: {other_url}\nclaude:\n  config_dirs: [{}]\n  account_auth_file_only: false\n  routing:\n    account_probe: fixed\n    account:\n      remote@example.invalid: fixed\n",
+        serde_json::to_string(home.path()).unwrap()
+    )).await;
+    trust(&running, &fixed, &fixed_url);
+    trust(&running, &other, &other_url);
+    let client = proxy_port_client_via(&running, &proxy_url_with_userinfo(&running, "probe=other"));
+    let response = client
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"saved-refresh","client_id":"client"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(other.requests.try_recv().is_err());
+    let requests = take_requests(&mut fixed);
+    assert!(
+        requests
+            .iter()
+            .any(|s| s.starts_with("GET /api/oauth/profile "))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|s| s.starts_with("POST /v1/oauth/token "))
+    );
+}
