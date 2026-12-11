@@ -1432,3 +1432,53 @@ async fn connect_probe_cannot_redirect_the_lookup_for_a_saved_claude_refresh() {
             .any(|s| s.starts_with("POST /v1/oauth/token "))
     );
 }
+
+#[tokio::test]
+async fn connect_probe_remembers_a_saved_claude_login_on_plain_tunnels() {
+    let mut mapped = fixture("http", "oauth_json").await;
+    let mut probe = fixture("http", "oauth_json").await;
+    let mapped_url = format!("http://{}", mapped.addr);
+    let probe_url = format!("http://{}", probe.addr);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"saved-access","refreshToken":"saved-refresh"}}"#,
+    )
+    .unwrap();
+    let running = running(&format!(
+        "connect_credential_routing: true\nproxies:\n  mapped: {mapped_url}\n  lookup: {probe_url}\nclaude:\n  config_dirs: [{}]\n  account_auth_file_only: false\n  routing:\n    account:\n      remote@example.invalid: mapped\n",
+        serde_json::to_string(home.path()).unwrap()
+    )).await;
+    trust(&running, &mapped, &mapped_url);
+    trust(&running, &probe, &probe_url);
+    let first = proxy_port_client_via(&running, &proxy_url_with_userinfo(&running, "probe=lookup"));
+    for (step, client) in [("first", first), ("plain", proxy_port_client(&running))] {
+        let response = client
+            .get("https://api.anthropic.com/api/oauth/usage")
+            .bearer_auth("saved-access")
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{step} tunnel");
+    }
+    let refresh = proxy_port_client(&running)
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(r#"{"grant_type":"refresh_token","refresh_token":"saved-refresh","client_id":"client"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), 200);
+    let lookups = take_requests(&mut probe);
+    assert_eq!(lookups.len(), 1);
+    assert!(lookups[0].starts_with("GET /api/oauth/profile "));
+    let requests = take_requests(&mut mapped);
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[..2]
+            .iter()
+            .all(|s| s.starts_with("GET /api/oauth/usage "))
+    );
+    assert!(requests[2].starts_with("POST /v1/oauth/token "));
+}

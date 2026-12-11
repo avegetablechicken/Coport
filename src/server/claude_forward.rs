@@ -123,18 +123,23 @@ impl Adapter for Claude {
         let (proxy, account_id, configured) = server
             .config
             .claude
-            .resolve_refresh_with_profile(
-                &token,
-                existing.as_ref(),
-                probe,
-                |access, probe| async move {
-                    let named = server
-                        .lookup_account::<Claude>(&access, &probe, logger)
-                        .await?;
-                    *recovered = Some(named.clone());
-                    Ok(named)
-                },
-            )
+            .resolve_refresh_with_profile(&token, existing.as_ref(), probe, |access| async move {
+                // A saved refresh can use the paired access token's cached
+                // account. Only a configured probe can send it upstream.
+                let named = match &server.config.claude.routing.account_probe {
+                    Some(probe) => {
+                        server
+                            .lookup_account::<Claude>(&access, probe, logger)
+                            .await?
+                    }
+                    None => server
+                        .claude_identities
+                        .known(&access, true)
+                        .ok_or(Error::config("Claude account has no proxy route."))?,
+                };
+                *recovered = Some(named.clone());
+                Ok(named)
+            })
             .await?;
         // A learned or saved refresh token names its account; a probe has none.
         RouteRecord {

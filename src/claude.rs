@@ -405,7 +405,7 @@ impl Claude {
         token: &str,
         learned: Option<&ClaudeIdentity>,
     ) -> Result<(Choice, Option<String>, bool)> {
-        self.resolve_refresh_with_profile(token, learned, None, |_, _| async {
+        self.resolve_refresh_with_profile(token, learned, None, |_| async {
             Err(Error::config("Claude account has no proxy route."))
         })
         .await
@@ -419,7 +419,7 @@ impl Claude {
         lookup: F,
     ) -> Result<(Choice, Option<String>, bool)>
     where
-        F: FnOnce(String, Choice) -> Fut,
+        F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = Result<ClaudeIdentity>>,
     {
         // As for a looked-up access token (see `apply_profile`).
@@ -461,20 +461,12 @@ impl Claude {
                 Err(error) => {
                     // Older releases saved the rotated pair without its refresh route.
                     // Only the paired access token may identify this saved refresh token.
-                    // The client supplied only the refresh token. It cannot
-                    // choose the exit for the paired access token on disk.
-                    let probe = self.routing.account_probe.as_ref();
                     let access = saved["claudeAiOauth"]["accessToken"]
                         .as_str()
                         .filter(|v| valid_token(v));
-                    match (
-                        self.account_auth_file_only,
-                        identity.as_ref(),
-                        access,
-                        probe,
-                    ) {
-                        (false, None, Some(access), Some(probe)) => {
-                            let named = lookup(access.into(), probe.clone()).await?;
+                    match (self.account_auth_file_only, identity.as_ref(), access) {
+                        (false, None, Some(access)) => {
+                            let named = lookup(access.into()).await?;
                             let choice = self.account_choice(Some(&named))?;
                             identity = Some(named);
                             choice
@@ -566,15 +558,21 @@ impl Claude {
                     .or_else(|| learned.and_then(|routes| routes.access_identity(token)));
                 match self.account_choice(identity.as_ref()) {
                     Ok(proxy) => matches.push(proxy),
-                    // Missing or stale local metadata can be resolved using the
-                    // saved token and an explicitly configured probe route.
-                    Err(error) => {
-                        let probe = self.routing.account_probe.as_ref().or_else(|| {
-                            tunnel_probe
-                                .filter(|_| !self.account_auth_file_only && identity.is_none())
-                        });
-                        local_probe = Some(probe.ok_or(error)?);
-                    }
+                    // A previous tunnel may already have identified this exact
+                    // access token even when this request has no lookup route.
+                    Err(error) => match known(token) {
+                        Some(cached) => {
+                            matches.push(self.account_choice(Some(&cached))?);
+                            identity = Some(cached);
+                        }
+                        None => {
+                            let probe = self.routing.account_probe.as_ref().or_else(|| {
+                                tunnel_probe
+                                    .filter(|_| !self.account_auth_file_only && identity.is_none())
+                            });
+                            local_probe = Some(probe.ok_or(error)?);
+                        }
+                    },
                 }
             }
         }
