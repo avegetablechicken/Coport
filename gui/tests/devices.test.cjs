@@ -654,6 +654,42 @@ test('a known capability failure outranks an older successful SSH check', () => 
   assert.equal(h.deviceList.status(h.deviceList.devices[0]).state, 'running');
 });
 
+test('re-entering Devices during an automatic refresh completes the range changed on Home', async () => {
+  const pending = [];
+  const h = devicesHarness((command, args) => {
+    if (command === 'get_devices') return Promise.resolve([{ id: 'ms', name: 'MS', ssh: { host: 'MS' } }]);
+    if (command === 'get_merged_data') return new Promise(resolve => pending.push({ args, resolve }));
+    return Promise.resolve([]);
+  });
+  const peers = { minutes: 360, scope: 'model', traffic: { requests: 3 },
+    sources: [{ name: 'MS', included: true, traffic: { requests: 3 } }] };
+  h.deviceList.views['360:model'] = peers;
+  h.ui.deviceTrafficMinutes = 1440;
+  const initial = h.deviceList.load();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].args.refreshRemote, true);
+
+  h.ui.page = 'main';
+  await h.listeners.change({ target: Object.assign(scripts.element('home-traffic-range'), { value: '360' }) });
+  await h.action('page', { dataset: { page: 'devices' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.devicesPage(), /device\/ms:model:3/);
+  assert.equal(pending.length, 2, 'A cache read should start before remote history finishes');
+  assert.equal(pending[1].args.refreshRemote, false);
+  assert.equal(pending[1].args.minutes, 360);
+  const complete = { ...peers, local: { requests: 1 }, traffic: { requests: 4 } };
+  pending[1].resolve([complete]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.mergedDataBlock(), /merged:model:4/);
+  assert.equal(h.deviceList.remoteSelection, '1440:model');
+  pending[0].resolve([{ ...complete, minutes: 1440 }, peers]);
+  await initial;
+  pending[2].resolve([complete]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.filter(p => p.args.refreshRemote).length, 1);
+});
+
 test('a Devices visit during another device load is queued, not dropped', async () => {
   let resolveForwarders;
   const calls = [];

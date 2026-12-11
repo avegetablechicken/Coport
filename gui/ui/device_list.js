@@ -249,7 +249,13 @@ function createDeviceList({ invoke, Channel, trafficViews, page, minutes, snap, 
   async function load(refreshRemote = false) {
     // A visit arriving during another load (e.g. from Settings) runs afterwards,
     // so the visit still starts a due refresh.
-    if (list.refreshing) { list.refreshQueued = true; return; }
+    if (list.refreshing) {
+      list.refreshQueued = true;
+      // Home or Activity may have changed the range while peers were
+      // loading. Complete the visible cards without starting another refresh.
+      if (page() === "devices" && list.loading && list.remote) await list.completeShown();
+      return;
+    }
     list.refreshing = true;
     try {
       await list.loadDefinitions();
