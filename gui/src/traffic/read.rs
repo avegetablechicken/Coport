@@ -377,17 +377,24 @@ mod tests {
 
     #[tokio::test]
     async fn changing_range_cancels_the_old_peer_read_and_publishes_the_new_range_first() {
-        use crate::data_api::{ReaderServices, Summary};
+        use crate::{data_api::Summary, test_support::DATA_KEY};
+        use coport::external_access::DataKey;
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.yaml"), CONFIG).unwrap();
-        std::fs::create_dir(dir.path().join("logs")).unwrap();
-        let log = dir.path().join("logs/proxy.log");
+        let config = Config::parse(CONFIG).unwrap();
+        let log = dir.path().join("proxy.log");
         std::fs::write(&log, "").unwrap();
-        crate::data_api::prepare_identity(dir.path()).unwrap();
-        let mut summary = crate::data_api::read_summary(dir.path(), ReaderServices::ALL).unwrap();
-        summary.node_id = uuid::Uuid::new_v4().to_string();
+        // The scripted peer needs no platform-specific SSH identity files.
+        let bytes = crate::data_api::publish(
+            &config,
+            &log,
+            &DataKey::new(DATA_KEY).unwrap(),
+            &uuid::Uuid::new_v4().to_string(),
+            &[],
+        )
+        .unwrap();
+        let summary: Summary = serde_json::from_slice(&bytes).unwrap();
         let selected = |minutes| {
             let mut partial = summary.clone();
             partial.schema_version = 4;
@@ -407,14 +414,7 @@ mod tests {
         }))
         .unwrap();
         let inputs = Arc::new(
-            Inputs::take(
-                dir.path().to_owned(),
-                Some(Config::parse(CONFIG).unwrap()),
-                log,
-                vec![source],
-                None,
-            )
-            .await,
+            Inputs::take(dir.path().to_owned(), Some(config), log, vec![source], None).await,
         );
         let (reads, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let summaries = data_client::Summaries::Scripted(Arc::new(move |_, selection| {
